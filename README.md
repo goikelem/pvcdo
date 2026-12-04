@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/banner.svg" alt="pvcdo: view and process weather and climate data" width="100%">
+<img src="banner.svg" alt="pvcdo: view and process weather and climate data" width="100%">
 
 [![Install and test](https://github.com/goikelem/pvcdo/actions/workflows/test.yml/badge.svg)](https://github.com/goikelem/pvcdo/actions/workflows/test.yml)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
