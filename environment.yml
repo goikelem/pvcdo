@@ -1,0 +1,26 @@
+# For systems whose own Python or libraries are too old (works with conda / mamba).
+#   conda env create -f environment.yml
+#   conda activate pvcdo
+name: pvcdo
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - pip
+  - numpy>=2.0
+  - xarray>=2024.10
+  - scipy>=1.14
+  - netcdf4>=1.7
+  - h5netcdf
+  - zarr
+  - dask
+  - bottleneck
+  - cftime
+  - rasterio
+  - cfgrib
+  - eccodes
+  - pyside6
+  - matplotlib
+  - imageio-ffmpeg
+  - pip:
+      - -e .

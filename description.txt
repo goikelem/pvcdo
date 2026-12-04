@@ -1,0 +1,1 @@
+pvcdo is a Python toolkit for weather and climate data: view NetCDF, GRIB, Zarr and GeoTIFF files in a Qt GUI, or process NetCDF data from the command line with CDO- and NCO-style operators for selection, statistics, regridding and editing. No CDO or NCO install needed. For Linux and Windows.

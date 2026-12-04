@@ -1,0 +1,77 @@
+[build-system]
+requires = ["setuptools>=75.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "automation-utility-scripts"
+version = "1.0.0"
+description = "WRF automation utilities, NetCDF/GRIB/Zarr viewer and CDO/NCO-style command-line tools"
+readme = "CLI.md"
+requires-python = ">=3.10"
+authors = [{ name = "Goitom Kelem" }]
+keywords = [
+    "WRF", "NetCDF", "GRIB", "Zarr", "weather", "climate", "meteorology",
+    "numerical-weather-prediction", "data-visualization",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: X11 Applications :: Qt",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Environment :: Console",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Atmospheric Science",
+    "Topic :: Scientific/Engineering :: Visualization",
+]
+
+# Core: the command-line tools. Kept small so it installs on as many systems as possible.
+dependencies = [
+    "numpy>=2.0",
+    "xarray>=2024.10",
+    "scipy>=1.14",
+    "netCDF4>=1.7",
+]
+
+[project.optional-dependencies]
+# The viewer. Qt has no wheels for some systems (for example Alpine / musl).
+gui = [
+    "PySide6>=6.8",
+    "matplotlib>=3.9",
+    "imageio-ffmpeg>=0.5",      # bundled ffmpeg for MP4 animation export
+]
+formats = [
+    "h5netcdf>=1.3",
+    "zarr>=2.18",
+    "dask[array]>=2024.10",
+    "bottleneck>=1.4",
+    "cftime>=1.6",
+    "rasterio>=1.4",            # GeoTIFF (e.g. CHIRPS .tif)
+]
+# GRIB needs the native ECMWF ecCodes library; kept optional so that a
+# failure to obtain it can never block installation of everything else.
+grib = ["cfgrib>=0.9.14", "eccodes>=2.38"]
+gis = ["geopandas>=1.0", "shapely>=2.0", "pyproj>=3.7", "pyogrio>=0.10"]
+test = ["pytest>=8"]
+all = ["automation-utility-scripts[gui,formats,grib,gis]"]
+
+# gui-scripts: on Windows this creates pvcdo-gui.exe without a console window.
+[project.gui-scripts]
+pvcdo-gui = "pvcdo:main"
+
+# Console command: "pvcdo cdo ...", "pvcdo ncks ...", or "pvcdo file.nc" for the viewer.
+[project.scripts]
+pvcdo = "pvcdo_cli:main"
+
+[project.urls]
+Homepage = "https://github.com/goikelem/PyNcview"
+Repository = "https://github.com/goikelem/PyNcview"
+Issues = "https://github.com/goikelem/PyNcview/issues"
+
+[tool.setuptools]
+py-modules = ["pvcdo", "pvcdo_cli", "pvcdo_io", "pvcdo_ops", "pvcdo_cdo", "pvcdo_nco"]

@@ -1,0 +1,289 @@
+"""End-to-end tests of the built-in CDO/NCO commands. Run: python -m pytest"""
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+import pvcdo_cli  # noqa: E402
+from pvcdo_io import Data, Var, date_to_seconds, dates, read, seconds_to_date, write  # noqa: E402
+
+LAT = np.array([-60.0, -20.0, 20.0, 60.0])
+LON = np.arange(0.0, 360.0, 60.0)
+
+
+def make(path, values, days, units="days since 2000-01-01", name="t2"):
+    write(Data({
+        "time": Var(("time",), np.asarray(days, float), {"units": units, "calendar": "standard"}),
+        "lat": Var(("lat",), LAT, {"units": "degrees_north"}),
+        "lon": Var(("lon",), LON, {"units": "degrees_east"}),
+        name: Var(("time", "lat", "lon"), values, {"units": "K"}, fill=-999.0),
+    }, unlimited={"time"}), path)
+    return str(path)
+
+
+@pytest.fixture
+def files(tmp_path):
+    rng = np.random.default_rng(1)
+    a = rng.normal(280, 10, (4, 4, 6))
+    a[1, 2, 3] = np.nan
+    b = rng.normal(280, 10, (4, 4, 6))
+    fa = make(tmp_path / "a.nc", a, [0, 1, 31, 366])
+    fb = make(tmp_path / "b.nc", b, [367, 368, 369, 370])
+    return tmp_path, fa, fb, a, b
+
+
+def run(*args):
+    return pvcdo_cli.run([*map(str, args)])
+
+
+def result(*args, name="t2"):
+    *cmd, out = args
+    assert run(*cmd, out) == 0
+    return read(out).vars[name].data
+
+
+def test_time_statistics(files):
+    d, fa, _, a, _ = files
+    np.testing.assert_allclose(result("cdo", "timmean", fa, d / "1.nc")[0], np.nanmean(a, 0))
+    avg = result("cdo", "timavg", fa, d / "2.nc")[0]
+    assert np.isnan(avg[2, 3]) and not np.isnan(avg[0, 0])
+    np.testing.assert_allclose(result("cdo", "timstd1", fa, d / "3.nc")[0], np.nanstd(a, 0, ddof=1))
+    years = result("cdo", "yearmean", fa, d / "4.nc")
+    np.testing.assert_allclose(years[0], np.nanmean(a[:3], 0))
+    np.testing.assert_allclose(years[1], a[3])
+    assert result("cdo", "monmean", fa, d / "5.nc").shape[0] == 3
+    assert result("cdo", "ymonmean", fa, d / "6.nc").shape[0] == 2      # January, February
+
+
+def test_field_mean_is_area_weighted(files):
+    d, fa, _, a, _ = files
+    edges = np.sin(np.deg2rad([-80, -40, 0, 40, 80]))
+    w = np.broadcast_to(np.diff(edges)[:, None], (4, 6))
+    got = result("cdo", "fldmean", fa, d / "o.nc")
+    assert got.shape == (4, 1, 1)
+    np.testing.assert_allclose(got[0, 0, 0], np.average(a[0], weights=w))
+
+
+def test_chaining_selection_and_overwrite(files):
+    d, fa, _, a, _ = files
+    out = d / "o.nc"
+    got = result("cdo", "timmean", "-subc,273.15", "-seltimestep,1/2", fa, out)
+    np.testing.assert_allclose(got[0], np.nanmean(a[:2], 0) - 273.15)
+    assert run("cdo", "copy", fa, out) == 1                   # exists, no -O
+    assert run("cdo", "-O", "selmon,2", fa, out) == 0
+    np.testing.assert_allclose(read(out).vars["t2"].data, a[2:3])
+
+
+def test_box_across_dateline(files):
+    d, fa, _, a, _ = files
+    out = d / "o.nc"
+    got = result("cdo", "sellonlatbox,-60,60,0,90", fa, out)
+    np.testing.assert_allclose(read(out).vars["lon"].data, [-60, 0, 60])
+    np.testing.assert_allclose(got, a[:, 2:][:, :, [5, 0, 1]])
+
+
+def test_merge_with_different_time_units(files, tmp_path):
+    d, fa, _, a, b = files
+    fc = make(d / "c.nc", b, [0, 24, 48, 72], units="hours since 2001-01-02")
+    out = d / "o.nc"
+    got = result("cdo", "mergetime", fc, fa, out)
+    np.testing.assert_allclose(got, np.concatenate([a, b]))
+    assert [t[:3] for t in dates(read(out))[1]][4:] == [(2001, 1, 2), (2001, 1, 3), (2001, 1, 4), (2001, 1, 5)]
+    assert run("ncrcat", "-O", fa, fc, out) == 0
+    assert read(out).vars["t2"].data.shape[0] == 8
+
+
+def test_arithmetic_remap_and_expr(files):
+    d, fa, fb, a, b = files
+    np.testing.assert_allclose(result("cdo", "sub", fa, fb, d / "1.nc"), a - b)
+    got = result("cdo", "remapbil,0:300:60/-60:60:40", fa, d / "2.nc")
+    np.testing.assert_allclose(got, a)                         # identity grid keeps values and gaps
+    mid = result("cdo", "remapbil,30:30:1/0:0:1", fa, d / "3.nc")
+    np.testing.assert_allclose(mid[0, 0, 0], a[0, 1:3, 0:2].mean())
+    np.testing.assert_allclose(result("cdo", "expr,tc=t2-273.15", fa, d / "4.nc", name="tc"), a - 273.15)
+    assert run("cdo", "expr,x=__import__('os')", fa, d / "5.nc") == 1
+
+
+def test_nco_average_and_difference(files):
+    d, fa, fb, a, b = files
+    np.testing.assert_allclose(result("ncra", fa, fb, d / "1.nc")[0], np.nanmean(np.concatenate([a, b]), 0))
+    np.testing.assert_allclose(result("nces", fa, fb, d / "2.nc"), np.nanmean([a, b], 0))
+    np.testing.assert_allclose(result("ncdiff", fa, fb, d / "3.nc"), a - b)
+    np.testing.assert_allclose(result("ncflint", "-w", "0.25,0.75", fa, fb, d / "4.nc"), .25 * a + .75 * b)
+    got = result("ncwa", "-a", "lat,lon", fa, d / "5.nc")
+    np.testing.assert_allclose(got, np.nanmean(a, (1, 2)))
+    assert result("ncecat", "-u", "member", fa, fb, d / "6.nc").shape == (2, 4, 4, 6)
+
+
+def test_nco_subset_reorder(files):
+    d, fa, _, a, _ = files
+    got = result("ncks", "-d", "time,1,2", "-d", "lat,-30.0,30.0", "-v", "t2", fa, d / "1.nc")
+    np.testing.assert_allclose(got, a[1:3, 1:3])
+    got = result("ncpdq", "-a", "lon,lat", fa, d / "2.nc")
+    np.testing.assert_allclose(got, a.transpose(0, 2, 1))
+    np.testing.assert_allclose(result("ncpdq", "-a", "-lat", fa, d / "3.nc"), a[:, ::-1])
+    assert run("ncks", "--no_such_option", fa, d / "4.nc") == 1
+    assert run("ncks", "-d", "lat,0,99", fa, d / "4.nc") == 1
+    assert not (d / "4.nc").exists()
+
+
+def test_nco_metadata(files):
+    d, fa, _, a, _ = files
+    out = d / "o.nc"
+    assert run("ncrename", "-v", "t2,temp", "-a", "temp@units,unit", fa, out) == 0
+    assert run("ncatted", "-a", "title,global,o,c,Test", "-a", "_FillValue,temp,o,d,-1.0", out) == 0
+    got = read(out)
+    assert got.attrs["title"] == "Test" and got.vars["temp"].attrs["unit"] == "K"
+    assert got.vars["temp"].fill == -1.0
+    np.testing.assert_allclose(got.vars["temp"].data, a)
+    assert run("ncap2", "-O", "-s", "double_t=temp*2", out, out) == 0   # output may equal input
+    np.testing.assert_allclose(read(out).vars["double_t"].data, a * 2)
+
+
+def test_wrf_layout(tmp_path):
+    lat, lon = np.meshgrid(np.arange(30.0, 35), np.arange(34.0, 40), indexing="ij")
+    times = np.array([list("2026-01-01_00:00:00"), list("2026-01-02_00:00:00")], "S1")
+    t = np.arange(60, dtype="float32").reshape(2, 5, 6)
+    u = np.zeros((2, 5, 7), "float32")
+    path = tmp_path / "wrfout"
+    write(Data({
+        "Times": Var(("Time", "DateStrLen"), times),
+        "XLAT": Var(("Time", "south_north", "west_east"), np.stack([lat, lat])),
+        "XLONG": Var(("Time", "south_north", "west_east"), np.stack([lon, lon])),
+        "T2": Var(("Time", "south_north", "west_east"), t),
+        "U": Var(("Time", "south_north", "west_east_stag"), u),
+    }, unlimited={"Time"}), path)
+    out = tmp_path / "o.nc"
+    assert run("cdo", "sellonlatbox,35,37,31,33", path, out) == 0
+    got = read(out)
+    np.testing.assert_allclose(got.vars["T2"].data, t[:, 1:4, 1:4])
+    assert got.vars["U"].data.shape == (2, 3, 4)
+    assert run("cdo", "-O", "daymean", path, out) == 0
+    assert read(out).vars["T2"].data.shape[0] == 2
+
+
+@pytest.mark.parametrize("calendar", ["standard", "noleap", "360_day", "all_leap"])
+def test_calendar_round_trip(calendar):
+    for date in [(1999, 1, 1, 0, 0, 0), (2000, 2, 28, 23, 59, 59), (2001, 12, 30, 12, 0, 0)]:
+        assert seconds_to_date(date_to_seconds(date, calendar), calendar) == date
+
+
+def test_script_runs_commands_without_qt(files):
+    d, fa, *_ = files
+    proc = subprocess.run([sys.executable, str(ROOT / "pvcdo.py"), "showname", fa],
+                          capture_output=True, text=True)
+    assert proc.returncode == 0 and proc.stdout.strip() == "t2", proc.stderr
+
+
+def test_different_grids_are_refused(files):
+    d, fa, fb, *_ = files
+    other = read(fb)
+    other.vars["lat"].data = other.vars["lat"].data + 1
+    write(other, d / "shifted.nc")
+    for command in (["cdo", "sub"], ["cdo", "ensmean"], ["ncdiff"], ["nces"]):
+        assert run(*command, fa, d / "shifted.nc", d / "no.nc") == 1
+    assert not (d / "no.nc").exists()
+
+
+def test_packed_input(tmp_path):
+    from scipy.io import netcdf_file
+    with netcdf_file(str(tmp_path / "p.nc"), "w") as f:
+        f.createDimension("x", 3)
+        v = f.createVariable("v", "i2", ("x",))
+        v[:] = [0, 10, -32767]
+        v.scale_factor, v.add_offset, v._FillValue = 0.5, 100.0, np.int16(-32767)
+    got = read(tmp_path / "p.nc").vars["v"].data
+    np.testing.assert_allclose(got, [100, 105, np.nan])
+
+
+def test_scalar_variable_does_not_corrupt_records(tmp_path):
+    write(Data({"time": Var(("time",), [0.0, 1.0, 2.0]), "height": Var((), 2.0)},
+               unlimited={"time"}), tmp_path / "s.nc")
+    got = read(tmp_path / "s.nc")
+    np.testing.assert_allclose(got.vars["time"].data, [0, 1, 2])
+    assert got.vars["height"].data == 2
+
+
+@pytest.fixture
+def examples(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", "")                     # no external programs available
+    rng = np.random.default_rng(2)
+    t2m = rng.normal(290, 5, (2, 4, 4)).astype("float32")
+    write(Data({"time": Var(("time",), [0.0, 40.0], {"units": "days since 2000-01-01"}),
+                "lat": Var(("lat",), np.arange(0.0, 20, 5)), "lon": Var(("lon",), np.arange(30.0, 50, 5)),
+                "t2m": Var(("time", "lat", "lon"), t2m)}, unlimited={"time"}), "in.nc")
+    grid = ("Time", "south_north", "west_east")
+    wrf = {n: rng.normal(3, 1, (30, 2, 3)).astype("float32") for n in ("T2", "RAINNC", "U10", "V10")}
+    write(Data({n: Var(grid, a) for n, a in wrf.items()}, unlimited={"Time"}), "wrfout.nc")
+    write(read("in.nc"), "day1.nc")
+    later = read("in.nc")
+    later.vars["time"].data = later.vars["time"].data + 100
+    write(later, "day2.nc")
+    return t2m, wrf
+
+
+def cli(line):
+    return pvcdo_cli.run(shlex.split(line))
+
+
+def test_requested_command_lines(examples):
+    t2m, wrf = examples
+    assert cli("timmean in.nc mean.nc") == 0
+    np.testing.assert_allclose(read("mean.nc").vars["t2m"].data[0], t2m.mean(0), rtol=1e-6)
+    assert cli("-O fldmean -subc,273.15 -selname,t2m in.nc series.nc") == 0
+    assert read("series.nc").vars["t2m"].data.shape == (2, 1, 1)
+    assert cli("monmean -sellonlatbox,34,43,3,15 in.nc monthly.nc") == 0
+    np.testing.assert_allclose(read("monthly.nc").vars["t2m"].data, t2m[:, 1:, 1:3], rtol=1e-6)
+    assert cli("remapbil,r360x180 in.nc regridded.nc") == 0
+    assert read("regridded.nc").vars["t2m"].data.shape == (2, 180, 360)
+    assert cli("-v T2,RAINNC -d Time,0,23 wrfout.nc subset.nc") == 0
+    sub = read("subset.nc")
+    assert set(sub.vars) == {"T2", "RAINNC"}
+    np.testing.assert_allclose(sub.vars["T2"].data, wrf["T2"][:24])
+    assert cli("day1.nc day2.nc both.nc") == 0
+    np.testing.assert_allclose(read("both.nc").vars["time"].data, [0, 40, 100, 140])
+    assert cli("-O -a lat,lon in.nc series.nc") == 0
+    np.testing.assert_allclose(read("series.nc").vars["t2m"].data, t2m.mean((1, 2)), rtol=1e-6)
+    assert cli('-s "wspd=sqrt(U10^2+V10^2)" wrfout.nc wind.nc') == 0
+    np.testing.assert_allclose(read("wind.nc").vars["wspd"].data, np.hypot(wrf["U10"], wrf["V10"]), rtol=1e-6)
+    assert cli("-a units,T2,o,c,K wrfout.nc out.nc") == 0
+    assert read("out.nc").vars["T2"].attrs["units"] == "K"
+
+
+def test_viewer_versus_command(examples):
+    assert cli("") is None
+    assert cli("in.nc") is None
+    assert cli("--lazy in.nc") is None
+    assert cli("day1.nc day2.nc in.nc") is None          # all exist: never overwritten
+    assert cli("-O day1.nc wrfout.nc in.nc") == 1        # incompatible: target kept
+    assert "t2m" in read("in.nc").vars
+    assert cli("-O day1.nc day2.nc in.nc") == 0
+    assert read("in.nc").vars["time"].data.size == 4
+
+
+def test_mistakes_are_reported(examples, capsys):
+    assert cli("timmen in.nc x.nc") == 1
+    assert "timmean" in capsys.readouterr().err
+    assert cli("-fldmaen in.nc x.nc") == 1
+    assert cli("-y max day1.nc day2.nc x.nc") == 1
+    assert cli("ncra -y max day1.nc day2.nc max.nc") == 0
+    assert cli("-O ncdiff day1.nc day2.nc diff.nc") == 0
+    assert not Path("x.nc").exists()
+
+
+def test_wildcards_are_expanded_for_windows(examples):
+    assert pvcdo_cli.expand_wildcards(["day*.nc", "out.nc"]) == ["day1.nc", "day2.nc", "out.nc"]
+    assert pvcdo_cli.expand_wildcards(["-s", "x=T2*U10", "*.none"]) == ["-s", "x=T2*U10", "*.none"]
+
+
+def test_missing_viewer_is_explained(examples, monkeypatch, capsys):
+    monkeypatch.setitem(sys.modules, "pvcdo", None)      # as if Qt were not installed
+    assert pvcdo_cli.main(["in.nc"]) == 1
+    assert "[gui]" in capsys.readouterr().err
