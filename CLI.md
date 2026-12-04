@@ -53,7 +53,10 @@ pvcdo -a units,T2,o,c,K in.nc out.nc
 - `fld*` and `mer*` weights come from latitude on regular grids. Curvilinear grids (WRF) are
   weighted equally. `vert*` ignores layer thickness.
 - Remapping is bilinear or nearest neighbour from a regular grid. There is no conservative remapping.
-- NetCDF groups are not read. A GRIB file must hold a single grid / level type.
+- NetCDF groups are not read.
+- GRIB (needs cfgrib): level types are combined; the valid time becomes the `time` dimension.
+- GeoTIFF (needs rasterio): a date such as `2001.01.22` in the file name becomes the time step.
+  Output is NetCDF or Zarr, never GeoTIFF or GRIB.
 - Without xarray only classic NetCDF-3 can be read and written.
 
 ## Operators

@@ -114,6 +114,16 @@ ENGINES = (None, "netcdf4", "h5netcdf", "scipy")
 # --------------------------------------------------------------------------- #
 # Data access
 # --------------------------------------------------------------------------- #
+def pip_hint(packages: str) -> str:
+    """Install command for the Python that is running now (not whichever pip is on PATH)."""
+    exe = sys.executable
+    if exe.lower().endswith("pythonw.exe"):        # pythonw shows no pip output
+        exe = exe[:-len("w.exe")] + ".exe"
+    call = "& " if os.name == "nt" else ""
+    prefix = "In PowerShell:\n" if os.name == "nt" else ""
+    return f'{prefix}  {call}"{exe}" -m pip install {packages}'
+
+
 def is_grib(p: Path) -> bool:
     """GRIB by extension, or by its leading 'GRIB' bytes.
 
@@ -207,7 +217,7 @@ def open_grib(p: Path) -> xr.Dataset:
         import cfgrib
     except Exception as exc:
         raise OSError("GRIB support needs cfgrib and the ecCodes library:\n"
-                      '  pip install "automation-utility-scripts[grib]"\n'
+                      f"{pip_hint('cfgrib eccodes')}\n"
                       f"({exc})") from exc
     opener = getattr(cfgrib, "open_datasets", None)
     if opener is None:  # very old cfgrib: single-dataset files only
@@ -1097,7 +1107,8 @@ class NetCDFViewer(QMainWindow):
             import geopandas as gpd
         except Exception as e:
             QMessageBox.warning(self, "Shapefile unavailable",
-                                'Install the GIS extras:  pip install "automation-utility-scripts[gis]"\n\n' + str(e))
+                                "Install the GIS packages, then restart the viewer.\n"
+                                f"{pip_hint('geopandas shapely pyproj pyogrio')}\n\n{e}")
             return
         added = None
         for p in paths:

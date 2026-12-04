@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="banner.svg" alt="pvcdo: view and process weather and climate data" width="100%">
+<img src="docs/banner.svg" alt="pvcdo: view and process weather and climate data" width="100%">
 
 [![Install and test](https://github.com/goikelem/pvcdo/actions/workflows/test.yml/badge.svg)](https://github.com/goikelem/pvcdo/actions/workflows/test.yml)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
@@ -30,8 +30,8 @@
 
 ```mermaid
 flowchart LR
-    A[("📦 NetCDF · Zarr · GRIB")] --> P{{"pvcdo"}}
-    T[("🗺️ GeoTIFF · Shapefile")] --> V
+    A[("📦 NetCDF · Zarr · GRIB · GeoTIFF")] --> P{{"pvcdo"}}
+    T[("🗺️ Shapefile")] --> V
     P -->|"pvcdo file.nc"| V["🖥️ Viewer"]
     P -->|"pvcdo timmean in out"| C["⌨️ Command line"]
     V --> E["🎞️ PNG · GIF · MP4 · CSV · NetCDF"]
@@ -95,7 +95,7 @@ conda activate pvcdo
 
 ```bash
 pip install .                    # command line, NetCDF
-pip install ".[gui,formats]"     # + viewer, Zarr, GeoTIFF
+pip install ".[gui,formats,gis]" # + viewer, Zarr, GeoTIFF, shapefiles
 pip install ".[all]"             # + GRIB, shapefiles
 ```
 
@@ -127,7 +127,7 @@ pvcdo wrfout.nc      # or just: pvcdo
 > [!TIP]
 > `Ctrl` + `←` / `→` steps between frames. `Ctrl` + `P` plays and pauses.
 
-GRIB needs the `grib` extra. Shapefiles need the `gis` extra.
+The Linux and Windows installers try to add GRIB and shapefile support. For other setups see [INSTALL.md](INSTALL.md).
 
 ## ⌨️ Command line
 
@@ -248,7 +248,7 @@ pvcdo ncwa --help      # options of one tool
 > pvcdo is an independent re-implementation of a **subset** of CDO and NCO. Its results have not been compared with theirs. Check important numbers before relying on them.
 
 - No conservative remapping, `ncremap` or `ncclimo`.
-- Whole files are loaded into memory by the command line.
+- Whole files are loaded into memory by the command line. Large GRIB files need several GB.
 - WRF (curvilinear) grid cells are weighted equally in field means.
 - Packed variables are written back unpacked.
 - The viewer is not available on Alpine and other musl-based systems.

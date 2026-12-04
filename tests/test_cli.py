@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import pvcdo_cli  # noqa: E402
-from pvcdo_io import Data, Var, date_to_seconds, dates, read, seconds_to_date, write  # noqa: E402
+from pvcdo_io import Data, Var, date_to_seconds, dates, merge_grib, read, seconds_to_date, write  # noqa: E402
 
 LAT = np.array([-60.0, -20.0, 20.0, 60.0])
 LON = np.arange(0.0, 360.0, 60.0)
@@ -286,4 +286,66 @@ def test_wildcards_are_expanded_for_windows(examples):
 def test_missing_viewer_is_explained(examples, monkeypatch, capsys):
     monkeypatch.setitem(sys.modules, "pvcdo", None)      # as if Qt were not installed
     assert pvcdo_cli.main(["in.nc"]) == 1
-    assert "[gui]" in capsys.readouterr().err
+    assert "pip install PySide6" in capsys.readouterr().err
+
+
+class _Obj:
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+    def close(self):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        pass
+
+
+def test_geotiff_with_stand_in_rasterio(tmp_path, monkeypatch):
+    """rasterio is replaced, so this checks only what pvcdo does with its results."""
+    values = np.array([[[1.0, 2.0], [-9999.0, 4.0]]])
+    src = _Obj(read=lambda: values.copy(), transform=_Obj(a=1.0, b=0.0, c=30.0, d=0.0, e=-1.0, f=12.0),
+               nodata=-9999.0, crs=None, width=2, height=2, descriptions=(None,), units=(None,))
+    monkeypatch.setitem(sys.modules, "rasterio", _Obj(open=lambda p: src))
+    names = [tmp_path / f"chirps-v3.0.rnl.2001.01.{d}.tif" for d in (22, 23)]
+    for n in names:
+        n.write_bytes(b"II*\0")
+    assert run("mergetime", *names, tmp_path / "o.nc") == 0
+    got = read(tmp_path / "o.nc")
+    assert [t[:3] for t in dates(got)[1]] == [(2001, 1, 22), (2001, 1, 23)]
+    np.testing.assert_allclose(got.vars["lat"].data, [10.5, 11.5])
+    np.testing.assert_allclose(got.vars["band_1"].data[0], [[np.nan, 4], [1, 2]])
+
+
+def test_grib_parts_are_combined():
+    """Plain objects shaped like cfgrib datasets; no real GRIB decoding here."""
+    def part(levels, kind, extra):
+        v = {"latitude": _Obj(dims=("latitude",), values=np.array([1.0, 0.0]), attrs={}),
+             "longitude": _Obj(dims=("longitude",), values=np.array([0.0, 1.0]), attrs={}),
+             "valid_time": _Obj(dims=(), values=np.array(86400), attrs={"units": "seconds since 1970-01-01T00:00:00"})}
+        dims = ("latitude", "longitude")
+        if levels:
+            v["isobaricInhPa"] = _Obj(dims=("isobaricInhPa",), values=np.array(levels), attrs={})
+            dims = ("isobaricInhPa",) + dims
+        v.update({k: _Obj(dims=(), values=np.array(x), attrs={}) for k, x in extra.items()})
+        v["t"] = _Obj(dims=dims, values=np.ones([len(levels)] * bool(levels) + [2, 2], "float32"),
+                      attrs={"GRIB_typeOfLevel": kind})
+        return _Obj(variables=v, coords={n for n in v if n != "t"}, attrs={})
+
+    got = merge_grib([part([850, 500], "isobaricInhPa", {}), part([700], "isobaricInhPa", {}),
+                      part([], "surface", {"surface": 0})])
+    assert got.vars["t"].dims == ("time", "isobaricInhPa", "latitude", "longitude")
+    assert got.vars["t_isobaricInhPa"].dims[1] == "isobaricInhPa_2"
+    assert got.vars["t_surface"].attrs["grib_level"] == "surface=0"
+    assert "surface" not in got.vars
+    assert dates(got)[1] == [(1970, 1, 2, 0, 0, 0)]
+
+
+def test_missing_reader_is_explained(tmp_path, monkeypatch, capsys):
+    for module, name in (("cfgrib", "a.grb"), ("rasterio", "a.tif")):
+        monkeypatch.setitem(sys.modules, module, None)
+        (tmp_path / name).write_bytes(b"x")
+        assert run("sinfo", tmp_path / name) == 1
+        assert f"-m pip install {module}" in capsys.readouterr().err

@@ -17,6 +17,10 @@ dependencies:
   - bottleneck
   - cftime
   - rasterio
+  - geopandas
+  - shapely
+  - pyproj
+  - pyogrio
   - cfgrib
   - eccodes
   - pyside6

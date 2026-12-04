@@ -190,7 +190,8 @@ def main(argv=None) -> int:
             import pvcdo
         except ImportError as exc:
             print(f"pvcdo: the viewer cannot start ({exc}).\n"
-                  "Install its parts with:  pip install \"automation-utility-scripts[gui]\"\n"
+                  "Install its parts with:\n"
+                  f'  "{sys.executable}" -m pip install PySide6 matplotlib imageio-ffmpeg\n'
                   "or run the installer again without --cli-only. See INSTALL.md.\n"
                   "Command-line use: pvcdo --help", file=sys.stderr)
             return 1

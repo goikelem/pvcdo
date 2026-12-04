@@ -1,15 +1,17 @@
 """In-memory data model, NetCDF I/O and CF time handling for the pvcdo CLI.
 
-Uses xarray when it is installed (NetCDF-3/4, Zarr, single-grid GRIB). Without
-xarray it falls back to scipy, which handles classic NetCDF-3 only.
+NetCDF and Zarr are read with xarray when it is installed; without it scipy reads
+classic NetCDF-3 only. GRIB needs cfgrib, GeoTIFF needs rasterio.
 Everything is loaded into memory.
 """
 from __future__ import annotations
 
 import datetime as _dt
+import importlib
 import os
 import re
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 
@@ -128,28 +130,40 @@ def read(path) -> Data:
     p = Path(path).expanduser()
     if not p.exists():
         raise ToolError(f"no such file: {path}")
+    if p.suffix.lower() in (".tif", ".tiff"):
+        return _read_geotiff(p)
+    if _is_grib(p):
+        return _read_grib(p)
     if _have_xarray():
         return _read_xarray(p)
     return _read_scipy(p)
 
 
+def _need(module, packages, what):
+    try:
+        return importlib.import_module(module)
+    except Exception as exc:        # a missing native library is not always ImportError
+        raise ToolError(f'{what} needs {packages}. Install with:\n'
+                        f'  "{sys.executable}" -m pip install {packages}\n({exc})') from exc
+
+
+def _is_grib(p: Path) -> bool:
+    if p.is_dir():
+        return False
+    if p.suffix.lower() in (".grb", ".grib", ".grb2", ".grib2"):
+        return True
+    try:
+        with open(p, "rb") as fh:
+            return fh.read(4) == b"GRIB"
+    except OSError:
+        return False
+
+
 def _read_xarray(p: Path) -> Data:
     import xarray as xr
     kw = dict(decode_cf=False)
-    try:
-        with open(p, "rb") as fh:
-            magic = fh.read(4)
-    except (IsADirectoryError, PermissionError):
-        magic = b""
     if p.is_dir() and p.suffix.lower() == ".zarr":
         ds = xr.open_zarr(p, **kw)
-    elif magic == b"GRIB":
-        import cfgrib
-        parts = cfgrib.open_datasets(str(p), backend_kwargs={"indexpath": ""}, decode_times=False)
-        if len(parts) != 1:
-            raise ToolError(f"{p.name}: GRIB file holds {len(parts)} different grids/level types; "
-                            "split it first or use the real cdo")
-        ds = parts[0]
     else:
         ds = xr.open_dataset(p, **kw)
     try:
@@ -160,6 +174,130 @@ def _read_xarray(p: Path) -> Data:
         return out
     finally:
         ds.close()
+
+
+# ---------------------------------------------------------------------- GRIB --
+def _read_grib(p: Path) -> Data:
+    cfgrib = _need("cfgrib", "cfgrib eccodes", "GRIB")
+    parts = cfgrib.open_datasets(str(p), backend_kwargs={"indexpath": ""}, decode_times=False)
+    if not parts:
+        raise ToolError(f"{p.name}: no readable GRIB messages")
+    try:
+        return merge_grib(parts)
+    finally:
+        for ds in parts:
+            ds.close()
+
+
+def merge_grib(parts) -> Data:
+    """Combine cfgrib's one-dataset-per-level-type list.
+
+    Dimensions with equal names but different values get _2, _3 ... suffixes, clashing
+    variable names get the level type appended, scalar levels become a 'grib_level'
+    attribute, and the valid time becomes a 'time' dimension of length 1.
+    """
+    out = Data()
+    registry: dict = {}                 # dimension name -> coordinate values (or size)
+    times = []
+    for ds in parts:
+        out.attrs.update({k: _plain(v) for k, v in ds.attrs.items()})
+        variables = dict(ds.variables)
+        coords = set(ds.coords)
+        scalars = {n: variables.pop(n) for n in list(variables) if n in coords and not variables[n].dims}
+        stamp = scalars.get("valid_time", scalars.get("time"))
+        if stamp is not None:
+            times.append((np.asarray(stamp.values).item(), dict(stamp.attrs)))
+        level = ", ".join(f"{n}={np.asarray(v.values).item()}" for n, v in scalars.items()
+                          if n not in ("time", "step", "valid_time"))
+
+        rename = {}
+        for v in variables.values():
+            for dim, size in zip(v.dims, np.shape(v.values)):
+                if dim in rename:
+                    continue
+                own = np.asarray(variables[dim].values) if dim in variables else np.arange(size)
+                new, n = dim, 1
+                while new in registry and not np.array_equal(registry[new], own):
+                    n += 1
+                    new = f"{dim}_{n}"
+                registry[new] = own
+                rename[dim] = new
+
+        for name, v in variables.items():
+            dims = tuple(rename[d] for d in v.dims)
+            is_coord = name in coords
+            new = rename.get(name, name)
+            if is_coord and new in out.vars and out.vars[new].dims == dims:
+                continue                                    # shared coordinate
+            kind = str(v.attrs.get("GRIB_typeOfLevel", "level"))
+            base, n = new, 1
+            while new in out.vars:
+                n += 1
+                new = f"{base}_{kind}" if n == 2 else f"{base}_{kind}_{n - 1}"
+            var = decode(dims, v.values, v.attrs)
+            if level and not is_coord:
+                var.attrs["grib_level"] = level
+            out.vars[new] = var
+
+    if times:
+        if len({t for t, _ in times}) != 1:
+            raise ToolError("GRIB messages have different valid times; split the file by time first")
+        value, attrs = times[0]
+        _add_time(out, value, attrs.get("units"), attrs.get("calendar", "proleptic_gregorian"))
+    return out
+
+
+def _add_time(data: Data, value, units, calendar) -> None:
+    """Give every gridded field a leading time dimension of length 1."""
+    if not units or "time" in data.sizes:
+        return
+    for name, v in data.vars.items():
+        if len(v.dims) >= 2 and name not in ("latitude", "longitude", "lat", "lon"):
+            v.data, v.dims = v.data[None, ...], ("time",) + v.dims
+    data.vars["time"] = Var(("time",), np.array([value], dtype="float64"),
+                            {"units": units, "calendar": calendar, "standard_name": "time"})
+    data.unlimited.add("time")
+
+
+# ------------------------------------------------------------------- GeoTIFF --
+_FILE_DATE = re.compile(r"(?<!\d)((?:19|20)\d\d)[._-](0[1-9]|1[0-2])(?:[._-](0[1-9]|[12]\d|3[01]))?(?!\d)")
+
+
+def _read_geotiff(p: Path) -> Data:
+    """Read a (Geo)TIFF such as CHIRPS. A date in the file name becomes the time step."""
+    rasterio = _need("rasterio", "rasterio", "GeoTIFF")
+    with rasterio.open(p) as src:
+        values = src.read().astype("float32")                 # (band, row, col)
+        tr = src.transform
+        if tr.b != 0 or tr.d != 0:
+            raise ToolError(f"{p.name}: rotated GeoTIFF grids are not supported")
+        if src.nodata is not None:
+            values[values == np.float32(src.nodata)] = np.nan
+        geographic = src.crs is None or bool(src.crs.is_geographic)
+        x = tr.c + (np.arange(src.width) + 0.5) * tr.a
+        y = tr.f + (np.arange(src.height) + 0.5) * tr.e
+        names = list(src.descriptions or [])
+        units = list(src.units or [])
+    if y.size > 1 and y[0] > y[-1]:                            # south to north
+        y, values = y[::-1], values[:, ::-1, :]
+    xname, yname = ("lon", "lat") if geographic else ("x", "y")
+    out = Data()
+    out.vars[yname] = Var((yname,), y.copy(), {"units": "degrees_north"} if geographic else {})
+    out.vars[xname] = Var((xname,), x, {"units": "degrees_east"} if geographic else {})
+    for i, band in enumerate(values):
+        name = (names[i] if i < len(names) else None) or f"band_{i + 1}"
+        if name in out.vars:
+            name = f"{name}_{i + 1}"
+        unit = units[i] if i < len(units) else None
+        out.vars[name] = Var((yname, xname), band.copy(), {"units": unit} if unit else {})
+    found = _FILE_DATE.search(p.name)
+    if found:
+        try:
+            day = _dt.date(int(found[1]), int(found[2]), int(found[3] or 1))
+        except ValueError:
+            return out
+        _add_time(out, (day - _dt.date(1900, 1, 1)).days, "days since 1900-01-01", "standard")
+    return out
 
 
 def _read_scipy(p: Path) -> Data:

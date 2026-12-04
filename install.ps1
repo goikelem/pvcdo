@@ -67,6 +67,18 @@ if (-not $result) {
     else { Write-Error "Installation failed (see the pip messages above)." }
 }
 
+# GRIB and shapefiles: optional, so a failure here never costs you the rest
+if ($result -ne "command line, NetCDF only") {
+    if (-not (Install-Pvcdo "[grib]")) {
+        Write-Warning "GRIB packages not installed; .grb files will not open."
+    }
+}
+if ($result -eq "viewer and command line") {
+    if (-not (Install-Pvcdo "[gis]")) {
+        Write-Warning "GIS packages not installed; shapefile overlays will not work."
+    }
+}
+
 # Small launchers, so that only pvcdo (not the whole environment) goes on PATH
 Set-Content -Encoding Ascii (Join-Path $Bin "pvcdo.cmd") '@"%~dp0..\venv\Scripts\pvcdo.exe" %*'
 Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $Bin "pvcdo-gui.cmd")

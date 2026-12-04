@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "automation-utility-scripts"
 version = "1.0.0"
 description = "WRF automation utilities, NetCDF/GRIB/Zarr viewer and CDO/NCO-style command-line tools"
-readme = "CLI.md"
+readme = "README.md"
 requires-python = ">=3.10"
 authors = [{ name = "Goitom Kelem" }]
 keywords = [
@@ -69,9 +69,9 @@ pvcdo-gui = "pvcdo:main"
 pvcdo = "pvcdo_cli:main"
 
 [project.urls]
-Homepage = "https://github.com/goikelem/PyNcview"
-Repository = "https://github.com/goikelem/PyNcview"
-Issues = "https://github.com/goikelem/PyNcview/issues"
+Homepage = "https://github.com/goikelem/pvcdo"
+Repository = "https://github.com/goikelem/pvcdo"
+Issues = "https://github.com/goikelem/pvcdo/issues"
 
 [tool.setuptools]
 py-modules = ["pvcdo", "pvcdo_cli", "pvcdo_io", "pvcdo_ops", "pvcdo_cdo", "pvcdo_nco"]

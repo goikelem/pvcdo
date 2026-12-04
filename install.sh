@@ -79,6 +79,14 @@ if [ -z "$RESULT" ]; then
     fi
 fi
 
+# GRIB and shapefiles: optional, so a failure here never costs you the rest
+if [ "$RESULT" != minimal ]; then
+    try_install "[grib]" || echo "warning: GRIB packages not installed; .grb files will not open"
+fi
+if [ "$RESULT" = full ]; then
+    try_install "[gis]" || echo "warning: GIS packages not installed; shapefile overlays will not work"
+fi
+
 ln -s "$VENV/bin/pvcdo" "$BIN_DIR/pvcdo"
 [ "$RESULT" = full ] && ln -s "$VENV/bin/pvcdo-gui" "$BIN_DIR/pvcdo-gui"
 

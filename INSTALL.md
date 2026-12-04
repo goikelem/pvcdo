@@ -61,7 +61,7 @@ This installs in editable mode, so keep the folder.
 
 ```
 pip install .                       # command line, NetCDF
-pip install ".[gui,formats]"        # plus viewer, Zarr, GeoTIFF
+pip install ".[gui,formats,gis]"    # plus viewer, Zarr, GeoTIFF, shapefiles
 pip install ".[all]"                # plus GRIB and shapefiles
 ```
 
@@ -69,3 +69,14 @@ For GRIB after using an installer script:
 
 - Linux: `~/.local/share/pvcdo/venv/bin/pip install cfgrib eccodes`
 - Windows: `%LOCALAPPDATA%\pvcdo\venv\Scripts\pip install cfgrib eccodes`
+
+## "No module named 'geopandas'"
+
+Shapefile overlays need the GIS packages in the same Python that runs pvcdo. Close the viewer,
+run the command for your setup, then start it again.
+
+- Linux installer: `~/.local/share/pvcdo/venv/bin/python -m pip install geopandas shapely pyproj pyogrio`
+- Windows installer (PowerShell):
+  `& "$env:LOCALAPPDATA\pvcdo\venv\Scripts\python.exe" -m pip install geopandas shapely pyproj pyogrio`
+- conda: `conda install -c conda-forge geopandas shapely pyproj pyogrio`
+- pip install from the project folder: `python -m pip install ".[gis]"`
