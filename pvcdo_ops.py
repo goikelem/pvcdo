@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import re
 import warnings
 
 import numpy as np
@@ -36,7 +37,7 @@ def coordinate_names(data: Data) -> set:
     out.update(n for n in lonlat(data) if n)
     if find_time(data):
         out.add(find_time(data))
-    out.update(n for n, v in data.vars.items() if v.data.dtype.kind not in "iufb"
+    out.update(n for n, v in data.vars.items() if v.kind not in "iufb"
                or n in ("XLAT_U", "XLONG_U", "XLAT_V", "XLONG_V", "XTIME", "time_bnds", "time_bounds"))
     return out & set(data.vars)
 
@@ -51,9 +52,9 @@ def horizontal_dims(data: Data):
     lon, lat = lonlat(data)
     if lon and lat:
         vlon, vlat = data.vars[lon], data.vars[lat]
-        if vlat.data.ndim == 1 and vlon.data.ndim == 1 and vlat.dims != vlon.dims:
+        if vlat.ndim == 1 and vlon.ndim == 1 and vlat.dims != vlon.dims:
             return vlat.dims[0], vlon.dims[0]
-        if vlat.data.ndim >= 2:
+        if vlat.ndim >= 2:
             return vlat.dims[-2], vlat.dims[-1]
     for y, x in (("south_north", "west_east"), ("y", "x")):
         if y in data.sizes and x in data.sizes:
@@ -87,11 +88,12 @@ def isel(data: Data, dim: str, index) -> Data:
     idx = np.arange(data.sizes[dim])[index]
     if idx.size == 0:
         raise ToolError(f"selection along '{dim}' is empty")
-    out = data.copy()
-    for v in out.vars.values():
+    out = Data(attrs=dict(data.attrs), unlimited=set(data.unlimited))
+    for name, v in data.vars.items():
+        out.vars[name] = v.copy()
         for axis, d in enumerate(v.dims):
             if d == dim:
-                v.data = np.take(v.data, idx, axis=axis)
+                out.vars[name] = v.take(axis, idx)      # reads only idx when still on disk
     return out
 
 
@@ -220,7 +222,7 @@ def reduce_data(data: Data, dims, stat, weights: Var | None = None) -> Data:
         elif name in fields:
             w = None if weights is None else _align(weights, v)
             out.vars[name] = _result(v, reduce_array(v.data, axes, stat, w), stat)
-        elif name == time or v.data.dtype.kind not in "iuf" or "time" in name.lower():
+        elif name == time or v.kind not in "iuf" or "time" in name.lower():
             values = v.data
             for i in axes:
                 values = np.take(values, [values.shape[i] - 1], axis=i)
@@ -248,7 +250,7 @@ def _align(w: Var, v: Var):
 def area_weights(data: Data):
     """Latitude-band weights for a regular lon/lat grid, else None (equal weights)."""
     lon, lat = lonlat(data)
-    if not lat or data.vars[lat].data.ndim != 1:
+    if not lat or data.vars[lat].ndim != 1:
         return None
     y = data.vars[lat].data.astype(float)
     if y.size == 1:
@@ -337,7 +339,7 @@ def ensemble(datasets, stat) -> Data:
     for name in field_names(first):
         arrays = []
         for d in datasets:
-            if name not in d.vars or d.vars[name].data.shape != first.vars[name].data.shape:
+            if name not in d.vars or d.vars[name].shape != first.vars[name].shape:
                 raise ToolError(f"variable '{name}' is missing or has another shape in one input")
             arrays.append(d.vars[name].data)
         stack = np.stack(arrays)
@@ -410,11 +412,62 @@ def map_fields(data: Data, func) -> Data:
     return out
 
 
+def mask_region(data: Data, shapefile) -> Data:
+    """Set every cell outside the polygons of a shapefile to missing (CDO maskregion)."""
+    import sys
+    import pvcdo_shape as shape
+
+    lon_name, lat_name = lonlat(data)
+    if not (lon_name and lat_name):
+        raise ToolError("no longitude/latitude coordinates")
+    features = shape.read_polygons(shapefile)
+    vlon, vlat = data.vars[lon_name], data.vars[lat_name]
+    lon, lat = vlon.data.astype(float), vlat.data.astype(float)
+    if lon.ndim == 1 and lat.ndim == 1 and vlon.dims != vlat.dims:
+        dims = (vlat.dims[0], vlon.dims[0])                    # regular grid
+        inside = shape.mask_grid(lon, lat, features)
+    elif lon.ndim == 1 and lat.ndim == 1:
+        dims = vlon.dims                                       # one list of points
+        inside = shape.mask_points(lon, lat, features)
+    else:
+        dims = horizontal_dims(data)                           # curvilinear (WRF ...)
+        if lon.ndim == 3:
+            lon, lat = lon[0], lat[0]
+        inside = shape.mask_points(lon, lat, features)
+    if not inside.any():
+        raise ToolError("no grid points inside the polygons (do the shapefile and the data "
+                        "use the same longitude/latitude coordinates?)")
+
+    out, partial = data.copy(), []
+    for name in field_names(data):
+        v = data.vars[name]
+        have = [d for d in dims if d in v.dims]
+        if len(have) != len(dims):
+            if have:
+                partial.append(name)
+            continue
+        axes = [v.dims.index(d) for d in dims]
+        keep = np.transpose(inside, np.argsort(axes))
+        shape_ = [1] * v.data.ndim
+        for a, n in zip(sorted(axes), keep.shape):
+            shape_[a] = n
+        res = np.where(keep.reshape(shape_), v.data.astype("float64"), np.nan)
+        out.vars[name] = _result(v, res, "mask")
+    if partial:
+        print(f"pvcdo: warning: not masked (other grid): {', '.join(partial)}", file=sys.stderr)
+    return out
+
+
 # ------------------------------------------------------------------- regrid --
 def target_grid(spec: str):
-    """'r360x180' (global regular) or 'lon0:lon1:dlon/lat0:lat1:dlat'."""
+    """'r360x180' (global regular), 'lon0:lon1:dlon/lat0:lat1:dlat' or one point 'lon=38.5_lat=13.5'."""
     try:
-        if spec.startswith("r"):
+        if spec.startswith("lon="):
+            m = re.fullmatch(r"lon=([^_,/]+)_lat=([^_,/]+)", spec)
+            if not m:
+                raise ToolError("remap to a point needs exactly one location: lon=LON_lat=LAT")
+            lon, lat = np.array([float(m[1])]), np.array([float(m[2])])
+        elif spec.startswith("r"):
             nx, ny = (int(x) for x in spec[1:].split("x"))
             lon = np.arange(nx) * 360.0 / nx
             lat = -90 + (np.arange(ny) + 0.5) * 180.0 / ny
@@ -435,7 +488,7 @@ def remap(data: Data, spec: str, method: str) -> Data:
     Points outside the source grid become missing.
     """
     lon_name, lat_name = lonlat(data)
-    if not lon_name or not lat_name or data.vars[lon_name].data.ndim != 1 or data.vars[lat_name].data.ndim != 1:
+    if not lon_name or not lat_name or data.vars[lon_name].ndim != 1 or data.vars[lat_name].ndim != 1:
         raise ToolError("remapping needs a regular 1-D lon/lat source grid")
     ydim, xdim = horizontal_dims(data)
     new_lon, new_lat = target_grid(spec)
@@ -462,6 +515,13 @@ def remap(data: Data, spec: str, method: str) -> Data:
 
     x0, x1, tx, xout = weights(src_x, new_lon, True)
     y0, y1, ty, yout = weights(src_y, new_lat, False)
+    # Only the source rows and columns that the target touches are needed. For a point that is
+    # four values per field, so a large file on disk is not read as a whole.
+    ux, uy = np.unique(np.concatenate([x0, x1])), np.unique(np.concatenate([y0, y1]))
+    if ux.size < src_x.size or uy.size < src_y.size:
+        data = isel(isel(data, ydim, uy), xdim, ux)
+        x0, x1 = np.searchsorted(ux, x0), np.searchsorted(ux, x1)
+        y0, y1 = np.searchsorted(uy, y0), np.searchsorted(uy, y1)
     fields = set(field_names(data))
     out = Data(attrs=dict(data.attrs), unlimited=set(data.unlimited))
     for name, v in data.vars.items():
@@ -556,7 +616,7 @@ def assign(data: Data, script: str) -> Data:
             return dims, res
 
         dims, result = value(ev(tree[0].value))
-        like = max(used, key=lambda v: v.data.ndim) if used else None
+        like = max(used, key=lambda v: v.ndim) if used else None
         attrs = dict(like.attrs) if isinstance(tree[0].value, ast.Name) else (
             {k: like.attrs[k] for k in ("coordinates", "grid_mapping") if k in like.attrs} if like else {})
         out.vars[tree[0].targets[0].id] = Var(dims, np.array(result), attrs)

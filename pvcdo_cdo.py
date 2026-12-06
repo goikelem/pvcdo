@@ -5,11 +5,14 @@
 from __future__ import annotations
 
 import sys
+import time
 
 import numpy as np
 
+import pvcdo_info as info
 import pvcdo_ops as ops
-from pvcdo_io import ToolError, dates, find_time, read, write
+from pvcdo_table import table
+from pvcdo_io import ToolError, close_all, dates, find_time, read, write
 
 OPERATORS: dict = {}          # name -> (function, number of inputs (-1 = any), writes a file, help)
 
@@ -43,11 +46,27 @@ def _none(params):
 
 
 # -- information ---------------------------------------------------------------
-@operator("sinfo", out=False, help="structure of a file")
-@operator("info", out=False, help="structure of a file")
-def _info(d, p):
-    _none(p)
-    print(ops.describe(d[0]))
+def _listing(function, names):
+    def run(d, p):
+        _none(p)
+        start = time.perf_counter()
+        text, nvars, nsteps = function(d[0], d[0].source or "", names)
+        print(text)
+        print(f"pvcdo  {function.__name__:>5}: Processed {nvars} variable{'' if nvars == 1 else 's'} "
+              f"over {nsteps} timestep{'' if nsteps == 1 else 's'} [{time.perf_counter() - start:.2f}s]",
+              file=sys.stderr)
+    return run
+
+
+operator("sinfo", out=False, help="structure of a file (CDO layout)")(_listing(info.sinfo, False))
+operator("sinfon", out=False, help="structure of a file, with variable names")(_listing(info.sinfo, True))
+operator("info", out=False, help="min, mean and max of every field (CDO layout)")(_listing(info.info, False))
+operator("infon", out=False, help="min, mean and max of every field, with variable names")(_listing(info.info, True))
+
+
+@operator("outputtab", out=False, help="outputtab,KEY,...: table of values (date,time,lon,lat,level,name,value ...)")
+def _outputtab(d, p):
+    print(table(d[0], p or ["date", "time", "lon", "lat", "level", "value"]))
 
 
 @operator("showname", out=False, help="list variable names")
@@ -178,6 +197,13 @@ def _box(d, p):
     return ops.lonlat_box(d[0], *_numbers(p, 4))
 
 
+@operator("maskregion", help="maskregion,SHAPEFILE: cells outside the polygons -> missing")
+def _maskregion(d, p):
+    if len(p) != 1 or not p[0]:
+        raise ToolError("maskregion needs one file: maskregion,region.shp")
+    return ops.mask_region(d[0], p[0])
+
+
 # -- arithmetic ----------------------------------------------------------------
 for _name in ops.BINARY:
     operator(_name, 2, help=f"{_name} two files")(
@@ -231,7 +257,7 @@ _PERIODS = {
 
 def _regular(data):
     lat = ops.lonlat(data)[1]
-    if not lat or data.vars[lat].data.ndim != 1:
+    if not lat or data.vars[lat].ndim != 1:
         raise ToolError("zonal and meridional statistics need a regular lon/lat grid")
 
 
@@ -249,7 +275,7 @@ def _register_stats():
             y, x = ops.horizontal_dims(d[0])
             w = None if s in ("min", "max", "sum") else ops.area_weights(d[0])
             if w is None and s not in ("min", "max", "sum") and ops.lonlat(d[0])[1] \
-                    and d[0].vars[ops.lonlat(d[0])[1]].data.ndim > 1:
+                    and d[0].vars[ops.lonlat(d[0])[1]].ndim > 1:
                 print("pvcdo: warning: curvilinear grid, cells are weighted equally", file=sys.stderr)
             return ops.reduce_data(d[0], [y, x], s, w)
 
@@ -331,6 +357,18 @@ def run(argv, history="") -> int:
                 raise ToolError(f"unsupported output format '{value}'")
     if not args:
         raise ToolError("no operator given")
+    # A sink such as outputtab or sinfo writes to the terminal and takes the data produced by
+    # the operators after it. Written first it is right already. Written after other operators
+    # (cdo -selname,v -outputtab,date,value -remapnn,... in.nc) it is moved to the front, so the
+    # others still apply before it.
+    first_op = args[0].lstrip("-").split(",")[0]
+    sinks = [] if first_op in OPERATORS and not OPERATORS[first_op][2] else \
+        [i for i, t in enumerate(args) if i and t.startswith("-")
+             and t.lstrip("-").split(",")[0] in OPERATORS and not OPERATORS[t.lstrip("-").split(",")[0]][2]]
+    if sinks:
+        args.insert(0, args.pop(sinks[0]))
+        if not args[1].startswith("-"):
+            args[1] = "-" + args[1]
     name, params = _split(args.pop(0))
     func, nin, has_out, _ = OPERATORS[name]
     outfile = None

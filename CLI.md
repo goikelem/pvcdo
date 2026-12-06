@@ -26,6 +26,7 @@ See [INSTALL.md](INSTALL.md) to install. `python pvcdo.py ...` also works withou
 pvcdo timmean in.nc mean.nc
 pvcdo -O fldmean -subc,273.15 -selname,t2m in.nc series.nc
 pvcdo monmean -sellonlatbox,34,43,3,15 in.nc monthly.nc
+pvcdo -O maskregion,region.shp in.nc masked.nc
 pvcdo remapbil,r360x180 in.nc regridded.nc
 pvcdo -v T2,RAINNC -d Time,0,23 wrfout.nc subset.nc
 pvcdo day1.nc day2.nc both.nc
@@ -46,6 +47,7 @@ pvcdo -a units,T2,o,c,K in.nc out.nc
 
 ## How results can differ from real CDO / NCO
 
+- `maskregion` reads plain lon/lat `.shp` files itself; projected shapefiles, GeoJSON and GeoPackage need geopandas.
 - It covers the lists below only. Anything else stops with an error.
 - Whole files are loaded into memory.
 - Packed variables (scale_factor / add_offset) are written back unpacked.
@@ -103,6 +105,7 @@ pvcdo -a units,T2,o,c,K in.nc out.nc
   info           structure of a file
   ln             ln of every value
   log10          log10 of every value
+  maskregion     maskregion,SHAPEFILE: cells outside the polygons -> missing
   meravg         meridional avg
   merge          merge variables of several files
   mergetime      merge files and sort by time
@@ -244,3 +247,29 @@ options: -O -A -h -4 -3 -o ARG --output ARG -v ARG -x -d ARG -a ARG
 ncap2: arithmetic expressions
 options: -O -A -h -4 -3 -o ARG --output ARG -s ARG -v
 ```
+
+## Looking at files and extracting points (CDO/ncdump compatible)
+
+```bash
+pvcdo -h file.nc                    # header, like ncdump -h  (NetCDF-3, NetCDF-4, HDF5)
+pvcdo ncdump -v time,X file.nc      # header + selected variables;  -c = coordinate variables,  -k = file kind
+pvcdo sinfo file.nc                 # structure, in CDO's layout (reads no field data, so it is quick)
+pvcdo sinfon file.nc                # same, variable names instead of parameter IDs
+pvcdo info file.nc                  # min / mean / max for every field and time step (also infon)
+
+# time series at one point, to a text file
+pvcdo -outputtab,date,value -remapnn,lon=38.5_lat=13.5 input.nc > point.txt
+pvcdo cdo -selname,t2m -outputtab,date,time,lon,lat,value -remapnn,lon=38.5_lat=13.5 input.nc > t2m.txt
+```
+
+`outputtab` keys: `date time timestep year month day hour minute second level lon lat x y name value`.
+The first line starts with `#` and names the columns. Missing values are written as `nan`.
+An operator that only prints (`outputtab`, `sinfo`, ...) may be written anywhere in the chain; it is
+applied last. `remapnn`/`remapbil` accept a single point as `lon=LON_lat=LAT`.
+Files are read on demand: a point is extracted by reading only the few cells it needs.
+
+HDF5: NetCDF-4 files work through `netCDF4` or `h5netcdf`; plain HDF5 files without dimension
+scales are opened with `h5netcdf` (`phony_dims="sort"`). Install with
+`pip install netCDF4 h5netcdf h5py`.
+
+Time units that carry a zone suffix, such as `seconds since 1970-01-01 00:00:00.0 0:00` (wgrib2), are accepted.

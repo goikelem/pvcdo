@@ -8,7 +8,8 @@ Usage:
 
 Options:
     --lazy          never preload data; keep files open and read on demand
-    --max-mb N      preload files whose decoded size is <= N MB (default 2048)
+    --max-mb N      preload files whose decoded size is <= N MB (default 64);
+                    larger files are read one time step at a time, so they open at once
     --no-fast-exit  skip the hard exit at shutdown (only for debugging)
 
 Requires: xarray, numpy, matplotlib, PySide6
@@ -17,13 +18,20 @@ Optional: netCDF4 / h5netcdf, dask, cfgrib, zarr, geopandas
 Shortcuts: Ctrl+Left / Ctrl+Right = previous / next frame, Ctrl+P = play/pause.
 Files can also be dragged and dropped onto the window.
 
+Why files open quickly
+----------------------
+The window appears first and the file is opened afterwards. Only small files are read
+into memory; larger ones stay on disk and each plotted slice is read when it is shown
+(the most recent slices are cached, so stepping back and forth and looping are fast).
+
 Why the old version segfaulted on close
 ---------------------------------------
 The native NetCDF/HDF5 handles stayed open for the whole session and were
 finalised at interpreter shutdown, after Qt and the HDF5 library had already
 started tearing themselves down (a classic netCDF4 / h5py / Qt ordering crash).
-Now files that fit in memory are loaded and closed immediately, so no native
-handle exists while the GUI runs, and shutdown is deterministic.
+Files that fit in memory are loaded and closed immediately, so no native handle
+exists while the GUI runs. Larger files keep one handle that shutdown() closes in a
+fixed order before the hard exit, so shutdown stays deterministic.
 """
 from __future__ import annotations
 
@@ -79,6 +87,7 @@ if __name__ == "__main__":
 
 import argparse
 import gc
+import re
 import shutil
 import signal
 import traceback
@@ -102,7 +111,8 @@ from matplotlib import patheffects
 from matplotlib.figure import Figure
 
 APP_NAME = "PyNcview Pro"
-DEFAULT_MAX_MB = 2048
+DEFAULT_MAX_MB = 64     # larger files are read slice by slice instead of all at once
+SLICE_CACHE = 32        # recently shown slices kept for files that stay on disk
 GRIB_EXT = {".grb", ".grib", ".grb2", ".grib2"}
 TIFF_EXT = {".tif", ".tiff"}
 FILE_FILTER = ("Data files (*.nc *.nc4 *.cdf *.tif *.tiff *.grb *.grib *.grb2 *.grib2 *pgrb2* *pgrb2b*);;"
@@ -273,6 +283,35 @@ def open_geotiff(p: Path) -> xr.Dataset:
     return ds.sortby(yname)
 
 
+_TIME_ZONE_TAIL = re.compile(r"^(.*\d{1,2}:\d{2}(?::\d{2}(?:\.\d*)?)?)\s+(Z|UTC|GMT|[+-]?\d{1,2}(?::?\d{2})?)\s*$", re.I)
+
+
+def _clean_time_units(units: str) -> str:
+    """'seconds since 1970-01-01 00:00:00.0 0:00' (as written by wgrib2/CDO) -> a form xarray reads."""
+    m = _TIME_ZONE_TAIL.match(units.strip())
+    if not m:
+        return units
+    zone = m.group(2)
+    digits = re.sub(r"\D", "", zone)
+    if zone.upper() in ("Z", "UTC", "GMT") or not digits.strip("0"):
+        return m.group(1)                               # offset of zero
+    sign = "-" if zone.startswith("-") else "+"
+    hh, mm = (digits, "00") if len(digits) <= 2 else (digits[:-2], digits[-2:])
+    return f"{m.group(1)}{sign}{int(hh):02d}:{mm}"
+
+
+def _decode_tolerant(ds: xr.Dataset) -> xr.Dataset:
+    """Decode a dataset opened with decode_cf=False, repairing time units that xarray rejects."""
+    for var in ds.variables.values():
+        units = var.attrs.get("units")
+        if isinstance(units, str) and " since " in units:
+            var.attrs["units"] = _clean_time_units(units)
+    try:
+        return xr.decode_cf(ds)
+    except Exception:
+        return xr.decode_cf(ds, decode_times=False)      # show raw numbers rather than fail
+
+
 def _open_raw(p: Path) -> xr.Dataset:
     if p.is_dir() and p.suffix.lower() == ".zarr":
         return xr.open_zarr(p, chunks=None)
@@ -289,17 +328,43 @@ def _open_raw(p: Path) -> xr.Dataset:
             return xr.open_dataset(p, **kw)
         except Exception as exc:  # try the next backend
             errors.append(f"  [{engine or 'default'}] {exc}")
+    # Every backend failed with decoding: usually unusual time units. Read undecoded and repair.
+    for engine in ENGINES:
+        kw = dict(chunks=None, cache=False, decode_cf=False)
+        if engine:
+            kw["engine"] = engine
+        try:
+            raw = xr.open_dataset(p, **kw)
+        except Exception:
+            continue
+        try:
+            return _decode_tolerant(raw)
+        except Exception as exc:
+            raw.close()
+            errors.append(f"  [{engine or 'default'}, tolerant decode] {exc}")
+    # HDF5 files without dimension scales
+    try:
+        return xr.open_dataset(p, chunks=None, cache=False, engine="h5netcdf", phony_dims="sort")
+    except Exception as exc:
+        errors.append(f"  [h5netcdf, phony dims] {exc}")
     raise OSError(f"Could not open {p}\n" + "\n".join(errors))
 
 
 def open_dataset(path: str, max_bytes: int | None) -> tuple[xr.Dataset, bool]:
     """Open a dataset. Returns (dataset, is_lazy).
 
-    If the data fit within ``max_bytes`` they are read into memory and the file
-    is closed straight away, so no native handle outlives this function.
+    A dataset that fits within ``max_bytes`` is read into memory and the file is closed
+    straight away, so no native handle outlives this function. A larger one stays on disk:
+    opening reads only the metadata and the coordinates (so it is immediate), and each
+    slice is read when it is plotted.
     """
     ds = _open_raw(Path(path))
     if max_bytes is None or ds.nbytes > max_bytes:
+        for name in ds.coords:                  # small, and needed on every redraw
+            try:
+                ds[name].variable.load()
+            except Exception:
+                pass
         return ds, True
     try:
         ds.load()
@@ -525,6 +590,8 @@ class NetCDFViewer(QMainWindow):
         self._label_artists: list = []   # shapefile label Text artists on the current map
         self._grid = None          # (x, y, arr) of the last plotted regular grid
         self._limit_cache: dict = {}
+        self._slice_cache: dict = {}         # recent slices of files that stay on disk
+        self._slice_key = None
         self._closed = False
         # Multi-point time-series selection state
         self.selected_points = {}  # (iy, ix) -> metadata
@@ -534,7 +601,10 @@ class NetCDFViewer(QMainWindow):
         self.ts_ax = None
         self._build_ui()
         if files:
-            self.load_files(files)
+            # Show the window first; reading the file happens once the event loop runs.
+            self.file_label.setText("Opening…\n" + "\n".join(Path(f).name for f in files))
+            self.statusBar().showMessage("Opening " + ", ".join(Path(f).name for f in files) + " …")
+            QTimer.singleShot(0, lambda files=list(files): self.load_files(files))
 
     # ------------------------------------------------------------------ UI --
     def _build_ui(self):
@@ -649,12 +719,17 @@ class NetCDFViewer(QMainWindow):
         self.ds, self._sources = None, []
         self._grid = None
         self._limit_cache.clear()
+        self._slice_cache.clear()
+        self._slice_key = None
         for s in old_sources:
             close_quietly(s)
         close_quietly(old_ds)
 
     def load_files(self, paths):
         opened: list[xr.Dataset] = []
+        self.statusBar().showMessage("Opening " + ", ".join(Path(p).name for p in paths) + " …")
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        QApplication.processEvents()         # let the message paint before the blocking read
         try:
             paths = [str(Path(p).expanduser()) for p in paths]
             lazy = False
@@ -683,7 +758,10 @@ class NetCDFViewer(QMainWindow):
             mode = "on-demand" if lazy else "in memory"
             self.statusBar().showMessage(f"Loaded {len(paths)} file(s), {len(names)} data variables ({mode})")
         except Exception as e:
+            self.file_label.setText("Open (or drop) a NetCDF, GRIB, or Zarr dataset")
             QMessageBox.critical(self, "Cannot open dataset", f"{e}\n\n{traceback.format_exc()}")
+        finally:
+            QApplication.restoreOverrideCursor()
 
     # ---------------------------------------------------- variable / dims --
     def change_variable(self, name):
@@ -778,7 +856,21 @@ class NetCDFViewer(QMainWindow):
         if len(self.plot_dims) == 2:
             wanted = [d for d in self.plot_dims if d in da.dims]
             if len(wanted) == 2: da = da.transpose(*wanted)
+        self._slice_key = (self.var_name, tuple(sorted(indexers.items())), tuple(self.plot_dims))
         return da
+
+    def _slice_values(self, da):
+        """Values of the selected slice. For files that stay on disk the last few are cached."""
+        key = self._slice_key if self.lazy else None
+        if key is not None and key in self._slice_cache:
+            self._slice_cache[key] = values = self._slice_cache.pop(key)      # most recent last
+            return values
+        values = np.asarray(da.values)
+        if key is not None:
+            self._slice_cache[key] = values
+            while len(self._slice_cache) > SLICE_CACHE:
+                self._slice_cache.pop(next(iter(self._slice_cache)))
+        return values
 
     # ------------------------------------------------------------ colours --
     @staticmethod
@@ -818,7 +910,7 @@ class NetCDFViewer(QMainWindow):
             self.fig.clear(); ax = self.fig.add_subplot(111)
             self._main_ax = ax
             self._grid = None
-            arr = np.ma.masked_invalid(np.asarray(da.values, dtype=float))
+            arr = np.ma.masked_invalid(np.asarray(self._slice_values(da), dtype=float))
             attrs = self.ds[self.var_name].attrs
             if arr.ndim != 2: self._plot_key = None
             if arr.ndim == 2:
@@ -1645,7 +1737,8 @@ def main(argv=None):
     parser.add_argument("files", nargs="*", help="data files to open")
     parser.add_argument("--lazy", action="store_true", help="never preload data into memory")
     parser.add_argument("--max-mb", type=float, default=DEFAULT_MAX_MB,
-                        help=f"preload files up to this decoded size in MB (default {DEFAULT_MAX_MB})")
+                        help=f"preload files up to this decoded size in MB (default {DEFAULT_MAX_MB}); "
+                             "larger files are read slice by slice")
     parser.add_argument("--no-fast-exit", action="store_true", help="do not hard-exit after cleanup")
     args, qt_args = parser.parse_known_args(sys.argv[1:] if argv is None else argv)
 

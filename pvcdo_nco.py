@@ -175,10 +175,10 @@ def _attribute(data: Data, text: str):
         if att in ("_FillValue", "missing_value") and not isinstance(target, dict):
             if mode == "d":
                 target.fill = None
-                if np.isnan(target.data).any() if target.data.dtype.kind == "f" else False:
+                if np.isnan(target.data).any() if target.kind == "f" else False:
                     raise ToolError("cannot delete _FillValue while data are missing")
             else:
-                if target.data.dtype.kind not in "iuf":
+                if target.kind not in "iuf":
                     raise ToolError("_FillValue on a non-numeric variable")
                 if mode == "c" and target.fill is not None:
                     continue
@@ -281,7 +281,7 @@ def compute(tool, opts, inputs) -> Data:
             ops.check_grid(inputs[0], d)
             d = d.copy()
             # like NCO, time labels of a stacked file come from the first input
-            if time and time in d.vars and d.vars[time].data.shape == inputs[0].vars[time].data.shape:
+            if time and time in d.vars and d.vars[time].shape == inputs[0].vars[time].shape:
                 d.vars[time] = inputs[0].vars[time].copy()
             for name in fields:
                 if name not in d.vars:

@@ -349,3 +349,81 @@ def test_missing_reader_is_explained(tmp_path, monkeypatch, capsys):
         (tmp_path / name).write_bytes(b"x")
         assert run("sinfo", tmp_path / name) == 1
         assert f"-m pip install {module}" in capsys.readouterr().err
+
+
+# -- maskregion ------------------------------------------------------------------
+def write_shp(path, features):
+    """Minimal polygon shapefile writer. features: list of lists of rings (lon, lat points)."""
+    import struct
+    records = b""
+    for n, rings in enumerate(features, 1):
+        pts = [p for r in rings for p in r]
+        parts, at = [], 0
+        for r in rings:
+            parts.append(at); at += len(r)
+        xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+        body = struct.pack("<i4d2i", 5, min(xs), min(ys), max(xs), max(ys), len(parts), len(pts))
+        body += struct.pack(f"<{len(parts)}i", *parts)
+        body += b"".join(struct.pack("<2d", *p) for p in pts)
+        records += struct.pack(">2i", n, len(body) // 2) + body
+    head = struct.pack(">7i", 9994, 0, 0, 0, 0, 0, (100 + len(records)) // 2)
+    head += struct.pack("<2i8d", 1000, 5, 0, 0, 0, 0, 0, 0, 0, 0)
+    Path(path).write_bytes(head + records)
+    return str(path)
+
+
+SQUARE = [(31, 11), (31, 14), (36, 14), (36, 11), (31, 11)]            # lon 31-36, lat 11-14
+HOLE = [(33, 12), (34, 12), (34, 13), (33, 13), (33, 12)]
+
+
+def test_maskregion_regular_grid(examples):
+    t2m, _ = examples                         # lat 0,5,10,15  lon 30,35,40,45
+    write_shp("sq.shp", [[SQUARE]])
+    assert cli("-O -maskregion,sq.shp in.nc masked.nc") == 1            # no grid point inside
+    write_shp("big.shp", [[[(32, 4), (32, 11), (41, 11), (41, 4), (32, 4)]]])   # lat 5,10 x lon 35,40
+    assert cli("-O maskregion,big.shp in.nc masked.nc") == 0
+    got = read("masked.nc").vars["t2m"].data
+    keep = np.zeros((4, 4), bool); keep[1:3, 1:3] = True
+    np.testing.assert_allclose(got[:, keep], t2m[:, keep], rtol=1e-6)
+    assert np.isnan(got[:, ~keep]).all()
+    assert read("masked.nc").vars["lat"].data.shape == (4,)             # grid unchanged
+
+
+def test_maskregion_hole_and_wrapped_longitudes(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    lat, lon = np.arange(10.0, 15.5, 0.5), np.arange(30.0, 37.5, 0.5)
+    write(Data({"lat": Var(("lat",), lat), "lon": Var(("lon",), lon),
+                "v": Var(("lat", "lon"), np.ones((lat.size, lon.size)))}), "g.nc")
+    write_shp("h.shp", [[SQUARE, HOLE]])
+    assert cli("maskregion,h.shp g.nc o.nc") == 0
+    got = read("o.nc").vars["v"].data
+    yy, xx = np.meshgrid(lat, lon, indexing="ij")
+    expect = (xx > 31) & (xx < 36) & (yy > 11) & (yy < 14) & ~((xx > 33) & (xx < 34) & (yy > 12) & (yy < 13))
+    assert np.array_equal(~np.isnan(got)[(xx != 31) & (xx != 36) & (yy != 11) & (yy != 14) &
+                                         (xx != 33) & (xx != 34) & (yy != 12) & (yy != 13)],
+                          expect[(xx != 31) & (xx != 36) & (yy != 11) & (yy != 14) &
+                                 (xx != 33) & (xx != 34) & (yy != 12) & (yy != 13)])
+    assert np.isnan(got[(xx > 33) & (xx < 34) & (yy > 12) & (yy < 13)]).all()      # hole
+    shifted = read("g.nc")
+    shifted.vars["lon"].data = shifted.vars["lon"].data + 360.0                   # 0..360 style grid
+    write(shifted, "g360.nc")
+    assert cli("maskregion,h.shp g360.nc o360.nc") == 0
+    np.testing.assert_array_equal(np.isnan(read("o360.nc").vars["v"].data), np.isnan(got))
+
+
+def test_maskregion_curvilinear_and_errors(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    lat, lon = np.meshgrid(np.arange(30.0, 35), np.arange(34.0, 40), indexing="ij")
+    t = np.arange(60, dtype="float32").reshape(2, 5, 6)
+    grid = ("Time", "south_north", "west_east")
+    write(Data({"XLAT": Var(grid, np.stack([lat, lat])), "XLONG": Var(grid, np.stack([lon, lon])),
+                "T2": Var(grid, t)}, unlimited={"Time"}), "wrf.nc")
+    write_shp("w.shp", [[[(34.5, 30.5), (34.5, 32.5), (37.5, 32.5), (37.5, 30.5), (34.5, 30.5)]]])
+    assert cli("maskregion,w.shp wrf.nc out.nc") == 0
+    got = read("out.nc").vars["T2"].data
+    keep = (lat > 30.5) & (lat < 32.5) & (lon > 34.5) & (lon < 37.5)
+    np.testing.assert_allclose(got[:, keep], t[:, keep])
+    assert np.isnan(got[:, ~keep]).all()
+    write_shp("far.shp", [[[(100, 0), (100, 1), (101, 1), (101, 0), (100, 0)]]])
+    assert cli("maskregion,far.shp wrf.nc nope.nc") == 1
+    assert cli("maskregion,missing.shp wrf.nc nope.nc") == 1

@@ -25,17 +25,72 @@ class ToolError(Exception):
 
 
 class Var:
-    def __init__(self, dims, data, attrs=None, dtype=None, fill=None):
+    """One variable. The values may be read on first use (see _Lazy), so questions about
+    shape, kind or dimensions never touch the disk."""
+
+    def __init__(self, dims, data=None, attrs=None, dtype=None, fill=None, *,
+                 loader=None, shape=None, mem_dtype=None, ondisk=None):
         self.dims = tuple(dims)
-        self.data = np.asarray(data)
         self.attrs = dict(attrs or {})
-        self.dtype = np.dtype(dtype) if dtype is not None else self.data.dtype
+        self._loader = loader
+        if loader is None or data is not None:
+            arr = np.asarray(data)
+            self._data, self._shape, self._mem = arr, arr.shape, arr.dtype
+            self._loader = None
+        else:
+            self._data, self._shape, self._mem = None, tuple(shape), np.dtype(mem_dtype)
+        self.dtype = np.dtype(dtype) if dtype is not None else self._mem
         self.fill = fill            # value that stands for NaN on disk
+        self.ondisk = np.dtype(ondisk) if ondisk is not None else self.dtype
+
+    @property
+    def data(self):
+        if self._data is None:
+            arr = np.asarray(self._loader())
+            self._data, self._shape, self._mem, self._loader = arr, arr.shape, arr.dtype, None
+        return self._data
+
+    @data.setter
+    def data(self, value):
+        arr = np.asarray(value)
+        self._data, self._shape, self._mem, self._loader = arr, arr.shape, arr.dtype, None
+
+    @property
+    def shape(self):
+        return self._shape
+
+    @property
+    def ndim(self):
+        return len(self._shape)
+
+    @property
+    def kind(self):
+        """numpy kind of the values in memory ('f', 'i', 'S' ...)."""
+        return self._mem.kind
+
+    @property
+    def loaded(self):
+        return self._data is not None
 
     def copy(self, data=None, dims=None):
-        return Var(self.dims if dims is None else dims,
-                   self.data.copy() if data is None else data,
-                   dict(self.attrs), self.dtype, self.fill)
+        dims = self.dims if dims is None else dims
+        if data is None and self._data is None:         # still on disk: share the reader
+            return Var(dims, None, dict(self.attrs), self.dtype, self.fill, loader=self._loader,
+                       shape=self._shape, mem_dtype=self._mem, ondisk=self.ondisk)
+        return Var(dims, self.data.copy() if data is None else data,
+                   dict(self.attrs), self.dtype, self.fill, ondisk=self.ondisk)
+
+    def take(self, axis, idx):
+        """Values at idx along axis. Reads only those values when the variable is still on disk."""
+        idx = np.asarray(idx)
+        if self._data is None and hasattr(self._loader, "take"):
+            shape = list(self._shape)
+            shape[axis] = idx.size
+            return Var(self.dims, None, dict(self.attrs), self.dtype, self.fill,
+                       loader=self._loader.take(axis, idx), shape=shape,
+                       mem_dtype=self._mem, ondisk=self.ondisk)
+        return Var(self.dims, np.take(self.data, idx, axis=axis), dict(self.attrs),
+                   self.dtype, self.fill, ondisk=self.ondisk)
 
 
 class Data:
@@ -43,18 +98,21 @@ class Data:
         self.vars: dict[str, Var] = dict(variables or {})
         self.attrs = dict(attrs or {})
         self.unlimited = set(unlimited)
+        self.source = None                  # file this was read from, if any
 
     @property
     def sizes(self) -> dict:
         out: dict = {}
         for name, v in self.vars.items():
-            for d, n in zip(v.dims, v.data.shape):
+            for d, n in zip(v.dims, v.shape):
                 if out.setdefault(d, n) != n:
                     raise ToolError(f"dimension '{d}' has conflicting sizes ({out[d]} and {n}, at '{name}')")
         return out
 
     def copy(self):
-        return Data({k: v.copy() for k, v in self.vars.items()}, dict(self.attrs), set(self.unlimited))
+        out = Data({k: v.copy() for k, v in self.vars.items()}, dict(self.attrs), set(self.unlimited))
+        out.source = self.source
+        return out
 
 
 # ------------------------------------------------------------------ CF decode --
@@ -64,34 +122,82 @@ def _plain(value):
     return value
 
 
-def decode(dims, raw, attrs) -> Var:
-    """Apply _FillValue / missing_value / scale_factor / add_offset."""
+class _Plan:
+    """What decoding does to a variable, worked out from its type and attributes alone."""
+
+
+def decode_plan(raw_dtype, attrs) -> _Plan:
+    """_FillValue / missing_value / scale_factor / add_offset / _Unsigned, without any values."""
+    p = _Plan()
+    raw_dtype = np.dtype(raw_dtype)
+    if raw_dtype.byteorder == ">":
+        raw_dtype = raw_dtype.newbyteorder("=")
+    p.attrs = attrs = {k: _plain(v) for k, v in attrs.items()}
+    p.trivial = raw_dtype.kind not in "iuf"
+    p.unsigned, p.fills, p.scale, p.offset, p.packed = False, [], None, None, False
+    p.native = raw_dtype
+    p.mem, p.dtype, p.fill = raw_dtype, None, None
+    if p.trivial:
+        return p
+    p.fills = [attrs.pop(k) for k in ("_FillValue", "missing_value") if k in attrs]
+    if str(attrs.pop("_Unsigned", "")).lower() == "true" and raw_dtype.kind == "i":
+        p.unsigned = True
+        p.native = raw_dtype = np.dtype(raw_dtype.str.replace("i", "u"))
+        p.mem = raw_dtype
+    p.scale, p.offset = attrs.pop("scale_factor", None), attrs.pop("add_offset", None)
+    p.packed = p.scale is not None or p.offset is not None
+    if not p.fills and not p.packed:
+        return p
+    p.mem = np.dtype("float32" if raw_dtype == np.float32 and not p.packed else "float64")
+    if p.packed:                            # written back unpacked
+        for k in ("valid_range", "valid_min", "valid_max"):   # refer to packed values
+            attrs.pop(k, None)
+        p.dtype, p.fill = p.mem, (9.969209968386869e36 if p.fills else None)
+    else:
+        p.dtype, p.fill = raw_dtype, np.ravel(p.fills[0])[0]
+    return p
+
+
+def decode_apply(raw, p: _Plan):
     raw = np.asarray(raw)
     if raw.dtype.byteorder == ">":
         raw = raw.astype(raw.dtype.newbyteorder("="))
-    attrs = {k: _plain(v) for k, v in attrs.items()}
-    if raw.dtype.kind not in "iuf":
-        return Var(dims, raw, attrs)
-    fills = [attrs.pop(k) for k in ("_FillValue", "missing_value") if k in attrs]
-    if str(attrs.pop("_Unsigned", "")).lower() == "true" and raw.dtype.kind == "i":
-        raw = raw.view(raw.dtype.str.replace("i", "u"))
-    scale, offset = attrs.pop("scale_factor", None), attrs.pop("add_offset", None)
-    packed = scale is not None or offset is not None
-    if not fills and not packed:
-        return Var(dims, raw, attrs)
-    data = raw.astype("float32" if raw.dtype == np.float32 and not packed else "float64")
-    for f in fills:
+    if p.trivial:
+        return raw
+    if p.unsigned:
+        raw = raw.view(p.native)
+    if not p.fills and not p.packed:
+        return raw
+    data = raw.astype(p.mem)
+    for f in p.fills:
         for x in np.ravel(f):
             data[raw == np.asarray(x).astype(raw.dtype)] = np.nan
-    if scale is not None:
-        data = data * np.ravel(scale)[0]
-    if offset is not None:
-        data = data + np.ravel(offset)[0]
-    if packed:                              # written back unpacked
-        for k in ("valid_range", "valid_min", "valid_max"):   # refer to packed values
-            attrs.pop(k, None)
-        return Var(dims, data, attrs, data.dtype, 9.969209968386869e36 if fills else None)
-    return Var(dims, data, attrs, raw.dtype, np.ravel(fills[0])[0])
+    if p.scale is not None:
+        data = data * np.ravel(p.scale)[0]
+    if p.offset is not None:
+        data = data + np.ravel(p.offset)[0]
+    return data
+
+
+def decode(dims, raw, attrs) -> Var:
+    """Apply _FillValue / missing_value / scale_factor / add_offset."""
+    raw = np.asarray(raw)
+    p = decode_plan(raw.dtype, attrs)
+    data = decode_apply(raw, p)
+    return Var(dims, data, p.attrs, p.dtype, p.fill, ondisk=raw.dtype)
+
+
+class _Lazy:
+    """Reads and decodes one variable of an open xarray dataset when asked."""
+
+    def __init__(self, var, plan):
+        self.var, self.plan = var, plan
+
+    def __call__(self):
+        return decode_apply(self.var.values, self.plan)
+
+    def take(self, axis, idx):
+        return _Lazy(self.var.isel({self.var.dims[axis]: idx}), self.plan)
 
 
 def encode(v: Var):
@@ -131,12 +237,15 @@ def read(path) -> Data:
     if not p.exists():
         raise ToolError(f"no such file: {path}")
     if p.suffix.lower() in (".tif", ".tiff"):
-        return _read_geotiff(p)
-    if _is_grib(p):
-        return _read_grib(p)
-    if _have_xarray():
-        return _read_xarray(p)
-    return _read_scipy(p)
+        out = _read_geotiff(p)
+    elif _is_grib(p):
+        out = _read_grib(p)
+    elif _have_xarray():
+        out = _read_xarray(p)
+    else:
+        out = _read_scipy(p)
+    out.source = str(p)
+    return out
 
 
 def _need(module, packages, what):
@@ -159,21 +268,85 @@ def _is_grib(p: Path) -> bool:
         return False
 
 
-def _read_xarray(p: Path) -> Data:
-    import xarray as xr
-    kw = dict(decode_cf=False)
-    if p.is_dir() and p.suffix.lower() == ".zarr":
-        ds = xr.open_zarr(p, **kw)
-    else:
-        ds = xr.open_dataset(p, **kw)
+_OPEN: list = []                # datasets that lazily read variables are still attached to
+LAZY_ABOVE = 100_000            # variables with more values than this are read on first use
+HDF5_MAGIC = b"\x89HDF\r\n\x1a\n"
+_ATTEMPTS = ({}, {"engine": "netcdf4"}, {"engine": "h5netcdf"},
+             {"engine": "h5netcdf", "phony_dims": "sort"},      # plain HDF5 without dimension scales
+             {"engine": "scipy"})
+
+
+def close_all() -> None:
+    """Close every file opened for lazy reading. Call when the command is finished."""
+    while _OPEN:
+        try:
+            _OPEN.pop().close()
+        except Exception:
+            pass
+
+
+def file_format(path) -> str:
+    """CDO-style name of the container format, from the first bytes."""
+    if not path:
+        return "NetCDF"
+    p = Path(path)
+    if p.is_dir():
+        return "Zarr"
     try:
-        out = Data(attrs={k: _plain(v) for k, v in ds.attrs.items()},
-                   unlimited=ds.encoding.get("unlimited_dims", ()))
-        for name, v in ds.variables.items():
+        with open(p, "rb") as fh:
+            head = fh.read(8)
+    except OSError:
+        return "NetCDF"
+    if head[:3] == b"CDF":
+        return {1: "NetCDF", 2: "NetCDF2", 5: "NetCDF5"}.get(head[3], "NetCDF")
+    if head == HDF5_MAGIC:
+        return "NetCDF4"
+    if head[:4] == b"GRIB":
+        return "GRIB2" if head[7:8] == b"\x02" else "GRIB"
+    return "NetCDF"
+
+
+def is_hdf5(p: Path) -> bool:
+    try:
+        with open(p, "rb") as fh:
+            return fh.read(8) == HDF5_MAGIC
+    except OSError:
+        return False
+
+
+def open_xarray(p: Path, **extra):
+    """Open without any CF decoding, trying every installed NetCDF/HDF5 backend in turn."""
+    import xarray as xr
+    if p.is_dir() and p.suffix.lower() == ".zarr":
+        return xr.open_zarr(p, decode_cf=False, **extra)
+    errors = []
+    for kw in _ATTEMPTS:
+        try:
+            return xr.open_dataset(p, decode_cf=False, **kw, **extra)
+        except Exception as exc:            # next backend
+            errors.append(f"  [{kw.get('engine', 'default')}{' phony' if 'phony_dims' in kw else ''}] "
+                          f"{str(exc).splitlines()[0] if str(exc) else type(exc).__name__}")
+    hint = ""
+    if is_hdf5(p):
+        hint = (f'\nHDF5 / NetCDF-4 files need netCDF4 or h5netcdf. Install with:\n'
+                f'  "{sys.executable}" -m pip install netCDF4 h5netcdf h5py')
+    raise ToolError(f"cannot open {p.name}:\n" + "\n".join(errors) + hint)
+
+
+def _read_xarray(p: Path) -> Data:
+    ds = open_xarray(p)
+    _OPEN.append(ds)
+    out = Data(attrs={k: _plain(v) for k, v in ds.attrs.items()},
+               unlimited=ds.encoding.get("unlimited_dims", ()))
+    for name, v in ds.variables.items():
+        dtype = np.dtype(v.dtype)
+        if dtype.kind not in "iuf" or v.size <= LAZY_ABOVE:
             out.vars[str(name)] = decode(v.dims, v.values, v.attrs)
-        return out
-    finally:
-        ds.close()
+            continue
+        plan = decode_plan(dtype, v.attrs)
+        out.vars[str(name)] = Var(v.dims, None, plan.attrs, plan.dtype, plan.fill,
+                                  loader=_Lazy(v, plan), shape=v.shape, mem_dtype=plan.mem, ondisk=dtype)
+    return out
 
 
 # ---------------------------------------------------------------------- GRIB --
@@ -302,6 +475,9 @@ def _read_geotiff(p: Path) -> Data:
 
 def _read_scipy(p: Path) -> Data:
     from scipy.io import netcdf_file
+    if is_hdf5(p):
+        raise ToolError(f"{p.name} is an HDF5 / NetCDF-4 file. Reading it needs xarray with netCDF4 or h5netcdf:\n"
+                        f'  "{sys.executable}" -m pip install xarray netCDF4 h5netcdf h5py')
     try:
         f = netcdf_file(str(p), "r", mmap=False, maskandscale=False)
     except (TypeError, ValueError, OSError) as exc:
@@ -336,6 +512,7 @@ def write(data: Data, path, overwrite=False, fmt=None) -> None:
             if fmt == "netcdf4":
                 raise ToolError("NetCDF-4 output needs xarray with netCDF4 or h5netcdf")
             _write_scipy(data, tmp)
+        close_all()                     # Windows cannot replace a file that is still open
         if zarr and p.exists():
             shutil.rmtree(p)
         os.replace(tmp, p)
@@ -406,7 +583,8 @@ _CALENDARS = {"standard": None, "gregorian": None, "proleptic_gregorian": None, 
               "noleap": "noleap", "365_day": "noleap", "all_leap": "all_leap",
               "366_day": "all_leap", "360_day": "360_day"}
 _UNITS_RE = re.compile(r"^\s*(\w+?)s?\s+since\s+(-?\d+)-(\d+)-(\d+)"
-                       r"(?:[ T_](\d+)(?::(\d+))?(?::(\d+(?:\.\d*)?))?)?\s*(?:Z|UTC|\+0?0(?::?00)?)?\s*$", re.I)
+                       r"(?:[ T_]+(\d+)(?::(\d+))?(?::(\d+(?:\.\d*)?))?)?"
+                       r"\s*(?:Z|UTC|GMT|([+-]?)(\d{1,2})(?::?(\d{2}))?)?\s*$", re.I)
 
 
 def _calendar(name):
@@ -451,6 +629,10 @@ def parse_units(units):
     if not m or m.group(1).lower() not in _UNIT_SECONDS:
         raise ToolError(f"unsupported time units '{units}'")
     ref = (int(m[2]), int(m[3]), int(m[4]), int(m[5] or 0), int(m[6] or 0), int(float(m[7] or 0)))
+    if m[9]:                                    # '... 00:00:00 +03:00' or the odd '... 00:00:00.0 0:00'
+        offset = (int(m[9]) * 3600 + int(m[10] or 0) * 60) * (-1 if m[8] == "-" else 1)
+        if offset:
+            ref = seconds_to_date(date_to_seconds(ref) - offset)
     return _UNIT_SECONDS[m.group(1).lower()], ref
 
 
@@ -459,10 +641,10 @@ def find_time(data: Data):
     names = sorted(data.vars, key=lambda n: (n.lower() not in ("time", "valid_time", "xtime"), n))
     for n in names:
         v = data.vars[n]
-        if v.data.ndim == 1 and " since " in str(v.attrs.get("units", "")) and "bnds" not in n.lower() \
+        if v.ndim == 1 and " since " in str(v.attrs.get("units", "")) and "bnds" not in n.lower() \
                 and "bounds" not in n.lower() and (n.lower() in ("time", "valid_time", "xtime") or v.dims[0] == n):
             return n
-    if "Times" in data.vars and data.vars["Times"].data.dtype.kind == "S":
+    if "Times" in data.vars and data.vars["Times"].kind == "S":
         return "Times"
     return None
 

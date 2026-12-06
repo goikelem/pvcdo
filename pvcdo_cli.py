@@ -13,6 +13,11 @@ No CDO or NCO installation is needed or used.
 Other tools are called by name:
   pvcdo ncra|nces|ncecat|ncdiff|ncbo|ncflint|ncrename|ncpdq ...
 
+  pvcdo -h file.nc                        header of a file, like ncdump -h
+  pvcdo ncdump [-h] [-c] [-v VARS] file   CDL listing (NetCDF-3, NetCDF-4, HDF5)
+  pvcdo sinfo|info file.nc                structure / statistics, in CDO's layout
+  pvcdo -outputtab,date,value -remapnn,lon=38.5_lat=13.5 in.nc > point.txt
+
   pvcdo --operators          list the operators
   pvcdo TOOL --help          options of one tool, e.g. pvcdo ncwa --help
 """
@@ -26,6 +31,7 @@ import sys
 import time
 
 import pvcdo_cdo
+import pvcdo_io
 import pvcdo_nco
 from pvcdo_io import ToolError
 
@@ -83,8 +89,12 @@ def route(argv):
     argv = list(argv)
     if not argv:
         return "gui", None, argv
+    if argv[0] == "-h" and len(argv) == 2 and not argv[1].startswith("-") and os.path.exists(argv[1]):
+        return "dump", None, ["-h", argv[1]]                # pvcdo -h file.nc  =  ncdump -h file.nc
     if argv[0] in ("-h", "--help"):
         return "help", None, argv
+    if argv[0] == "ncdump":
+        return "dump", None, argv[1:]
     if argv[0] == "--operators":
         return "operators", None, argv
     if any(t.split("=")[0] in GUI_OPTIONS for t in argv):
@@ -162,8 +172,11 @@ def run(argv):
             return 0
         if kind == "operators":
             print(pvcdo_cdo.usage())
-            print("\nTools:\n" + pvcdo_nco.usage())
+            print("\nTools:\n" + pvcdo_nco.usage() + "\n  ncdump    list a file as CDL (also: pvcdo -h file.nc)")
             return 0
+        if kind == "dump":
+            import pvcdo_dump
+            return pvcdo_dump.run(args)
         history = f"{time.ctime()}: pvcdo {shlex.join(argv)}"
         if kind == "cdo":
             return pvcdo_cdo.run(args, history)
@@ -175,6 +188,8 @@ def run(argv):
     except (OSError, ValueError, ImportError) as exc:
         print(f"{label}: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
+    finally:
+        pvcdo_io.close_all()                                # files that were read on demand
 
 
 def main(argv=None) -> int:

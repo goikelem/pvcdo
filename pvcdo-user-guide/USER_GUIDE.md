@@ -697,6 +697,20 @@ The command keeps every grid point inside the box and rewrites the coordinate ar
 - **WRF-ready.** On curvilinear grids (2-D `XLAT`/`XLONG`) the box selects the bounding rectangle of cells whose latitude *and* longitude fall inside, and staggered dimensions (`_stag`) are trimmed to match so staggered variables stay consistent.
 - If no grid point falls inside the box you get an error rather than an empty file.
 
+### 13.4a By shapefile — maskregion
+
+```bash
+pvcdo -O maskregion,Jeffara_tba.shp Jeffara_cropped.nc Jeffara_masked.nc
+```
+
+Keeps the values inside the polygons and sets every cell outside them to missing. The grid itself is not cut, so combine it with `sellonlatbox` first when you also want a smaller file (`pvcdo -O sellonlatbox,... in.nc box.nc`, then `maskregion`), or chain them: `pvcdo -O maskregion,area.shp -sellonlatbox,9.5,14,31.7,34.2 in.nc out.nc`.
+
+- Plain longitude/latitude `.shp` files are read directly; no extra packages are needed. Projected shapefiles (`.prj` starting with `PROJCS`), GeoJSON and GeoPackage need `geopandas`, which reprojects them.
+- Holes and multi-part polygons work; with several features a cell is kept if it is inside any of them.
+- Works on regular grids, WRF-style curvilinear grids, and 0–360 longitudes against a −180–180 shapefile.
+- Cells exactly on a polygon edge may fall either way.
+- If no cell is inside, you get an error instead of an all-missing file. Variables on a different (staggered) grid are left untouched, with a warning.
+
 ### 13.5 The NCO way: -v and -d
 
 ```bash
@@ -1097,6 +1111,7 @@ Weighting recap: `fld*`/`mer*` are latitude-band weighted on regular grids; `zon
 | `sellevel` | `VALUE,...` | levels by coordinate value |
 | `sellevidx` | `N,...` | levels by position (1-based) |
 | `sellonlatbox` | `lon1,lon2,lat1,lat2` | spatial cut; dateline-aware; works on WRF curvilinear grids |
+| `maskregion` | `FILE.shp` | cells outside the shapefile polygons → missing; grid is not cut (see 13.4a) |
 
 ### 21.4 Arithmetic
 

@@ -226,7 +226,7 @@ pvcdo -a units,T2,o,c,K in.nc out.nc
 | Family | Examples |
 |:---|:---|
 | 🔍 Information | `sinfo` `showname` `showtimestamp` `ntime` |
-| ✂️ Selection | `selname` `sellevel` `seltimestep` `selyear` `selmon` `seldate` `sellonlatbox` |
+| ✂️ Selection | `selname` `sellevel` `seltimestep` `selyear` `selmon` `seldate` `sellonlatbox` `maskregion` |
 | ➗ Arithmetic | `add` `sub` `mul` `div` `addc` `mulc` `sqrt` `expr` |
 | 🕒 Time statistics | `timmean` `daymax` `monsum` `yearmean` `ymonmean` |
 | 🌍 Spatial statistics | `fldmean` `zonmean` `mermean` `vertmax` |
