@@ -1,12 +1,13 @@
 """Operators with CDO-style names, syntax and chaining. CDO itself is not used.
 
-    pvcdo [-O] [-f nc|nc4] OPERATOR[,params] [-OPERATOR ...] infile... [outfile]
+    pvcdo [-O] [-f nc|nc4|grb2|tif] OPERATOR[,params] [-OPERATOR ...] infile... [outfile]
 """
 from __future__ import annotations
 
 import os
 import sys
 import time
+from pathlib import Path
 
 import numpy as np
 
@@ -14,7 +15,7 @@ import pvcdo_geo as geo
 import pvcdo_info as info
 import pvcdo_ops as ops
 from pvcdo_table import table
-from pvcdo_io import ToolError, close_all, dates, find_time, read, write
+from pvcdo_io import GRIB_SUFFIXES, ToolError, _is_grib, atomic, close_all, dates, find_time, read, write
 
 OPERATORS: dict = {}          # name -> (function, number of inputs (-1 = any), writes a file, help)
 
@@ -343,12 +344,13 @@ def _con(d, p):
 
 # gdal_translate-style output formats: -of NAME
 FORMATS = {"nc": "classic", "netcdf": "classic", "nc2": "classic", "nc4": "netcdf4", "netcdf4": "netcdf4",
-           "gtiff": "gtiff", "tif": "gtiff", "tiff": "gtiff", "geotiff": "gtiff", "zarr": "zarr"}
+           "gtiff": "gtiff", "tif": "gtiff", "tiff": "gtiff", "geotiff": "gtiff", "zarr": "zarr",
+           "grb2": "grib", "grib2": "grib", "grib": "grib"}
 
 
 # -- command line ------------------------------------------------------------
 def usage() -> str:
-    lines = ["usage: pvcdo [-O] [-f nc|nc4] OPERATOR[,params] [-OPERATOR ...] infile... [outfile]",
+    lines = ["usage: pvcdo [-O] [-f nc|nc4|grb2|tif] OPERATOR[,params] [-OPERATOR ...] infile... [outfile]",
              "", "Operators:"]
     lines += [f"  {n:<14} {h}" for n, (_, _, _, h) in sorted(OPERATORS.items())]
     return "\n".join(lines)
@@ -376,14 +378,14 @@ def run(argv, history="") -> int:
             overwrite = True
         elif flag == "-f":
             value = args.pop(0) if args else ""
-            fmt = {"nc": "classic", "nc2": "classic", "nc4": "netcdf4"}.get(value)
+            fmt = FORMATS.get(value.lower())
             if fmt is None:
                 raise ToolError(f"unsupported output format '{value}'")
         elif flag == "-of":
             value = args.pop(0) if args else ""
             fmt = FORMATS.get(value.lower())
             if fmt is None:
-                raise ToolError(f"unsupported output format '{value}' (use NetCDF, nc4, GTiff or Zarr)")
+                raise ToolError(f"unsupported output format '{value}' (use NetCDF, nc4, GTiff, GRIB2 or Zarr)")
             translate = True
     if not args:
         raise ToolError("no operator given")
@@ -419,6 +421,14 @@ def run(argv, history="") -> int:
         if nin < 0 and any(not a.startswith("-") and os.path.realpath(os.path.expanduser(a)) == target for a in args):
             raise ToolError(f"{outfile} is both an input and the output (did a wildcard such as *.tif match "
                             "an earlier result?). Use another output name, or narrow the pattern or delete the old file")
+
+    # GRIB in, GRIB out, only joining: copy the messages themselves, so nothing is lost
+    grib_out = outfile is not None and (fmt == "grib" or (fmt is None and outfile.lower().endswith(GRIB_SUFFIXES)))
+    if grib_out and name in ("copy", "cat", "mergetime") and not params and args \
+            and all(os.path.isfile(a) and _is_grib(Path(a)) for a in args):
+        from pvcdo_grib import copy_messages
+        atomic(outfile, overwrite, lambda tmp: copy_messages(args, tmp, name == "mergetime"))
+        return 0
 
     def evaluate(func, nin, params, tokens):
         inputs = []

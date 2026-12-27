@@ -314,3 +314,32 @@ scales are opened with `h5netcdf` (`phony_dims="sort"`). Install with
 `pip install netCDF4 h5netcdf h5py`.
 
 Time units that carry a zone suffix, such as `seconds since 1970-01-01 00:00:00.0 0:00` (wgrib2), are accepted.
+
+## Output format
+
+The output file name picks the format: `.nc` (NetCDF), `.tif` (GeoTIFF), `.grib2` / `.grb2` (GRIB2), `.zarr`.
+`-f nc|nc4|grb2|tif` overrides the name.
+
+```bash
+pvcdo mergetime grib_input_f* grib_out.grib2
+pvcdo -O maskregion,shapefile.shp input.tif output.tif
+```
+
+GRIB2 limits: `copy`, `cat` and `mergetime` of GRIB2 files copy the messages unchanged. Other results
+must be instantaneous fields on a regular lon/lat grid with known GRIB parameter names and units.
+Accumulations (such as rainfall totals) and time statistics are refused; write those as `.nc`.
+
+## Viewer: zoom and GeoTIFF time series
+
+Use the mouse wheel or **Zoom in** / **Zoom out**; **Full extent** resets. Open several dated `.tif`
+files together (`pvcdo rain_2026.09.*.tif`) and click the map to plot the time series.
+
+## Differences from CDO
+
+Compare with `pytest tests/test_reference.py` (needs CDO and NCO installed).
+
+- Time statistics carry the **last** date of the period. CDO's default is the middle; its
+  `--timestat_date last` gives the same dates as pvcdo.
+- `ymon*` output runs January to December. With less than a year of data CDO may start at another month.
+- `remapnn` leaves points outside the source grid missing; CDO fills them from the nearest cell.
+  A target point exactly halfway between two cells may take a different one.

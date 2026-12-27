@@ -75,4 +75,4 @@ Repository = "https://github.com/goikelem/pvcdo"
 Issues = "https://github.com/goikelem/pvcdo/issues"
 
 [tool.setuptools]
-py-modules = ["pvcdo", "pvcdo_cli", "pvcdo_io", "pvcdo_ops", "pvcdo_cdo", "pvcdo_nco", "pvcdo_shape", "pvcdo_info", "pvcdo_dump", "pvcdo_table", "pvcdo_geo", "pvcdo_text"]
+py-modules = ["pvcdo", "pvcdo_cli", "pvcdo_io", "pvcdo_ops", "pvcdo_cdo", "pvcdo_nco", "pvcdo_shape", "pvcdo_info", "pvcdo_dump", "pvcdo_table", "pvcdo_geo", "pvcdo_text", "pvcdo_grib"]

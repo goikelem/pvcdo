@@ -223,6 +223,8 @@ def reduce_data(data: Data, dims, stat, weights: Var | None = None) -> Data:
         elif name in fields:
             w = None if weights is None else _align(weights, v)
             out.vars[name] = _result(v, reduce_array(v.data, axes, stat, w), stat)
+            if time and data.vars[time].dims[0] in dims and data.vars[time].dims[0] in v.dims:
+                out.vars[name].attrs["cell_methods"] = f"time: {stat}"    # CF: processed over time
         elif name == time or v.kind not in "iuf" or "time" in name.lower():
             values = v.data
             for i in axes:

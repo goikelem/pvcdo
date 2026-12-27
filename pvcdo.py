@@ -97,6 +97,9 @@ from pathlib import Path
 import numpy as np
 import xarray as xr
 
+from pvcdo_geo import read_geotiff
+from pvcdo_io import ToolError
+
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
@@ -239,48 +242,14 @@ def open_grib(p: Path) -> xr.Dataset:
 
 
 def open_geotiff(p: Path) -> xr.Dataset:
-    """Read a (Geo)TIFF such as CHIRPS into a Dataset with lat/lon (or y/x) coordinates.
-
-    Uses rasterio. Nodata cells (e.g. CHIRPS -9999) become NaN; latitude is
-    returned in ascending order so the map is drawn north-up.
-    """
+    """Read a (Geo)TIFF with the same reader as the command line, so that a date in the
+    file name or band names becomes a time axis and time series can be plotted."""
     try:
-        import rasterio
-    except Exception as exc:
-        raise OSError("GeoTIFF support needs rasterio:\n"
-                      "  pip install rasterio\n"
-                      f"({exc})") from exc
-    with rasterio.open(p) as src:
-        data = src.read().astype("float32")            # (band, row, col)
-        tr = src.transform
-        if tr.b != 0 or tr.d != 0:
-            raise OSError(f"{p.name}: rotated/sheared GeoTIFF grids are not supported")
-        nodata = src.nodata
-        if nodata is not None:
-            data[data == np.float32(nodata)] = np.nan
-        geographic = bool(src.crs and src.crs.is_geographic) or src.crs is None
-        xname, yname = ("lon", "lat") if geographic else ("x", "y")
-        xs = tr.c + (np.arange(src.width) + 0.5) * tr.a
-        ys = tr.f + (np.arange(src.height) + 0.5) * tr.e
-        descs = list(src.descriptions or [])
-        units = (src.units[0] if src.units and src.units[0] else None)
-        tags = dict(src.tags())
-    names = []
-    for i in range(data.shape[0]):
-        d = descs[i] if i < len(descs) and descs[i] else f"band_{i + 1}"
-        names.append(_unique_name(d, names))
-    ds = xr.Dataset(
-        {n: ((yname, xname), data[i]) for i, n in enumerate(names)},
-        coords={yname: ys, xname: xs},
-    )
-    if geographic:
-        ds[xname].attrs.update(standard_name="longitude", units="degrees_east")
-        ds[yname].attrs.update(standard_name="latitude", units="degrees_north")
-    if units:
-        for n in names:
-            ds[n].attrs["units"] = units
-    ds.attrs.update({k: str(v) for k, v in tags.items()})
-    return ds.sortby(yname)
+        data = read_geotiff(p)
+    except ToolError as exc:
+        raise OSError(str(exc)) from exc
+    ds = xr.Dataset({n: xr.Variable(v.dims, v.data, dict(v.attrs)) for n, v in data.vars.items()})
+    return _decode_tolerant(ds)
 
 
 _TIME_ZONE_TAIL = re.compile(r"^(.*\d{1,2}:\d{2}(?::\d{2}(?:\.\d*)?)?)\s+(Z|UTC|GMT|[+-]?\d{1,2}(?::?\d{2})?)\s*$", re.I)
@@ -615,7 +584,8 @@ class NetCDFViewer(QMainWindow):
                           ("Export PNG", self.save_png), ("Export CSV", self.save_csv),
                           ("Export NetCDF", self.save_subset), ("Export animation", self.export_animation),
                           ("Shapefile", self.open_shapefile),
-                          ("Shape layers", self.toggle_shape_dock), ("Full extent", self.reset_view),
+                          ("Shape layers", self.toggle_shape_dock), ("Zoom in", self.zoom_in),
+                          ("Zoom out", self.zoom_out), ("Full extent", self.reset_view),
                           ("Clear points", self.clear_selected_points)]:
             b = QPushButton(label); b.clicked.connect(fn); toolbar.addWidget(b)
             tip = {"Clear points": "Remove all selected points.  Tip: right-click a single point on the map to remove just that one.",
@@ -685,6 +655,8 @@ class NetCDFViewer(QMainWindow):
 
         self._map_click_cid = self.canvas.mpl_connect("button_press_event", self.on_plot_click)
         self._map_move_cid = self.canvas.mpl_connect("motion_notify_event", self.on_plot_hover)
+
+        self.canvas.mpl_connect("scroll_event", self.on_plot_scroll)
 
         for keys, fn in (("Ctrl+Right", lambda: self.step_frame(+1)),
                          ("Ctrl+Left", lambda: self.step_frame(-1)),
@@ -1108,6 +1080,28 @@ class NetCDFViewer(QMainWindow):
         """Back to the full map extent."""
         self._plot_key = None
         self.redraw()
+
+    def zoom_by(self, factor, center=None):
+        """factor > 1 zooms out, also beyond the data; center is (x, y) in map coordinates."""
+        ax = self._main_ax
+        if ax is None or self._plot_key is None: return
+        (x0, x1), (y0, y1) = ax.get_xlim(), ax.get_ylim()
+        cx, cy = center if center else ((x0 + x1) / 2, (y0 + y1) / 2)
+        ax.set_xlim(cx + (x0 - cx) * factor, cx + (x1 - cx) * factor)
+        ax.set_ylim(cy + (y0 - cy) * factor, cy + (y1 - cy) * factor)
+        try: self.nav.push_current()
+        except Exception: pass
+        self.canvas.draw_idle()
+
+    def zoom_in(self, *_args):
+        self.zoom_by(0.8)
+
+    def zoom_out(self, *_args):
+        self.zoom_by(1.25)
+
+    def on_plot_scroll(self, event):
+        if event.inaxes is not None and event.inaxes is self._main_ax:
+            self.zoom_by(1.25 ** -event.step, (event.xdata, event.ydata))
 
     def _apply_view(self, view, redraw=False):
         if self._main_ax is None: return
@@ -1601,11 +1595,12 @@ class NetCDFViewer(QMainWindow):
             if dim not in (xdim, ydim, time_dim): indexers[dim] = int(slider.value())
         if self.frame_dim and self.frame_dim not in (xdim, ydim, time_dim):
             indexers[self.frame_dim] = int(self.frame_slider.value())
-        series = source.isel(indexers).squeeze(drop=True)
+        series = source.isel(indexers)
+        series = series.squeeze([d for d in series.dims if d != time_dim and series.sizes[d] == 1], drop=True)
         if time_dim not in series.dims:
             raise ValueError("The selected dimensions removed the time axis.")
         series = series.transpose(time_dim)
-        vals = np.asarray(series.values, dtype=float).squeeze()
+        vals = np.asarray(series.values, dtype=float)
         if vals.ndim != 1:
             raise ValueError(f"Expected a 1-D series, got shape {vals.shape}.")
         times = np.asarray(series[time_dim].values) if time_dim in series.coords else np.arange(vals.size)
@@ -1648,9 +1643,13 @@ class NetCDFViewer(QMainWindow):
                 time_dim, times, vals = self._extract_point_series(point)
                 xlabel = time_dim
                 label = f"{point['ydim']}={point['yval']}, {point['xdim']}={point['xval']}"
-                self.ts_ax.plot(times, np.ma.masked_invalid(vals), color=point["color"], linewidth=1.6, label=label)
+                self.ts_ax.plot(times, np.ma.masked_invalid(vals), color=point["color"], linewidth=1.6, label=label,
+                                marker="o" if len(vals) <= 60 else None)
             except Exception as e:
                 self.statusBar().showMessage(f"Time series error: {e}", 6000)
+                self.ts_ax.text(.5, .5, f"{e}\nFor GeoTIFF, put the date in the file name "
+                                "(rain_2026.09.03.tif) and open several files together.",
+                                ha="center", va="center", transform=self.ts_ax.transAxes, wrap=True)
         self.ts_ax.set_title(f"{title} — selected grid points")
         self.ts_ax.set_xlabel(xlabel)
         self.ts_ax.set_ylabel(f"{self.var_name} ({units})" if units else self.var_name)

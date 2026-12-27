@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import importlib
+import importlib.util
 import os
 import re
 import shutil
@@ -233,6 +234,7 @@ def _have_xarray() -> bool:
 
 
 TEXT_EXT = (".csv", ".tsv", ".txt")
+GRIB_SUFFIXES = (".grb", ".grib", ".grb2", ".grib2")
 
 
 def read(path) -> Data:
@@ -525,12 +527,14 @@ def _for_classic(data: Data) -> Data:
 
 
 def write(data: Data, path, overwrite=False, fmt=None) -> None:
-    """Write atomically. fmt: None (default), 'classic', 'netcdf4', 'zarr' or 'gtiff'."""
+    """Write atomically. fmt: None (from the file name), 'classic', 'netcdf4', 'zarr', 'gtiff' or 'grib'."""
     p = Path(path).expanduser()
     suffix = p.suffix.lower()
     if fmt is None and suffix in (".tif", ".tiff"):
         fmt = "gtiff"                                        # as gdal_translate: from the name
-    if fmt is None and suffix in (".grb", ".grib", ".grb2", ".grib2", *TEXT_EXT):
+    if fmt is None and suffix in GRIB_SUFFIXES:
+        fmt = "grib"
+    if fmt is None and suffix in TEXT_EXT:
         raise ToolError(f"{path}: the default output is NetCDF, which this file name does not describe")
     if p.exists() and not overwrite:
         raise ToolError(f"{path} exists; use -O to overwrite")
@@ -548,10 +552,15 @@ def write(data: Data, path, overwrite=False, fmt=None) -> None:
     tmpdir = Path(tempfile.mkdtemp(prefix=".pvcdo-", dir=p.parent or "."))
     try:
         tmp = tmpdir / p.name
-        if gtiff:
+        if fmt == "grib":
+            from pvcdo_grib import write_grib
+            write_grib(data, tmp)
+        elif gtiff:
             from pvcdo_geo import write_geotiff
             write_geotiff(data, tmp)
-        elif _have_xarray():
+        # without netCDF4 / h5netcdf, xarray falls back to scipy and corrupts record data
+        # next to a scalar variable (such as 'crs'); _write_scipy handles that case
+        elif zarr or (_have_xarray() and any(importlib.util.find_spec(m) for m in ("netCDF4", "h5netcdf"))):
             _write_xarray(data, tmp, zarr, fmt)
         else:
             if fmt == "netcdf4":
@@ -563,6 +572,17 @@ def write(data: Data, path, overwrite=False, fmt=None) -> None:
         os.replace(tmp, p)
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def atomic(path, overwrite, produce) -> None:
+    """Call produce(temporary file), then move the result to path."""
+    p = Path(path).expanduser()
+    if p.exists() and not overwrite:
+        raise ToolError(f"{path} exists; use -O to overwrite")
+    with tempfile.TemporaryDirectory(prefix=".pvcdo-", dir=p.parent) as tmpdir:
+        tmp = Path(tmpdir) / p.name
+        produce(tmp)
+        os.replace(tmp, p)
 
 
 def _write_xarray(data: Data, path: Path, zarr: bool, fmt) -> None:

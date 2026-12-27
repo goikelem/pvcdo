@@ -149,3 +149,31 @@ def test_compact_date_and_undated_tif(tmp_path, capsys):
     assert capsys.readouterr().out.split() == ["2026-09-03T00:00:00"]
     assert run("showtimestamp", raster(tmp_path / "input.tif", 1)) == 1
     assert "from the file name" in capsys.readouterr().err
+
+
+def test_output_from_scalar_and_record_variables_is_intact(tmp_path):
+    """NetCDF output must keep values when the file also holds a scalar variable."""
+    import pvcdo_io as io
+    data = io.Data({"time": io.Var(("time",), np.arange(3.0), {"units": "days since 2000-01-01"}),
+                    "crs": io.Var((), np.int32(0)),
+                    "a": io.Var(("time", "x"), np.arange(6.0).reshape(3, 2))}, unlimited=["time"])
+    io.write(data, tmp_path / "o.nc")
+    back = io.read(tmp_path / "o.nc")
+    np.testing.assert_array_equal(back.vars["a"].data, data.vars["a"].data)
+    io.close_all()
+
+
+def test_mergetime_grib_copies_messages(tmp_path):
+    ecc = pytest.importorskip("eccodes")
+    import pvcdo_cli
+    names = []
+    for hour in (6, 0):
+        gid = ecc.codes_grib_new_from_samples("regular_ll_sfc_grib2")
+        ecc.codes_set(gid, "dataTime", hour * 100)
+        names.append(tmp_path / f"f{hour}")
+        with open(names[-1], "wb") as fh:
+            ecc.codes_write(gid, fh)
+        ecc.codes_release(gid)
+    out = tmp_path / "out.grib2"
+    assert pvcdo_cli.run(["mergetime", *map(str, names), str(out)]) == 0
+    assert out.read_bytes() == names[1].read_bytes() + names[0].read_bytes()

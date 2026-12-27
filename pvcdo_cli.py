@@ -3,7 +3,7 @@
 No CDO or NCO installation is needed or used.
 
   pvcdo [file ...]                        open the viewer
-  pvcdo [-O] [-f nc|nc4] OPERATOR[,params] [-OPERATOR ...] infile... [outfile]
+  pvcdo [-O] [-f nc|nc4|grb2|tif] OPERATOR[,params] [-OPERATOR ...] infile... [outfile]
   pvcdo [-O] -v VARS | -d DIM,MIN,MAX in out        subset
   pvcdo [-O] in1 in2 [...] out                      concatenate records
   pvcdo [-O] -a DIM,... in out                      average over dimensions
