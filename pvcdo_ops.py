@@ -147,6 +147,7 @@ def lonlat_box(data: Data, lon1, lon2, lat1, lat2) -> Data:
 
 
 # --------------------------------------------------------------- statistics --
+BLOCK = 4_000_000       # values per block in reduce_array
 STATS = ("mean", "avg", "min", "max", "sum", "std", "std1", "var", "var1", "rms")
 
 
@@ -155,8 +156,21 @@ def reduce_array(a, axes, stat, weights=None):
 
     'mean' ignores missing values; 'avg' is missing if any contributor is missing.
     """
-    a = np.asarray(a, dtype="float64")
+    a = np.asarray(a)
     axes = tuple(axes)
+    # Work in blocks along the longest axis that is kept, so that the double-precision
+    # temporaries stay small. Each result depends on its own block only.
+    kept = [i for i in range(a.ndim) if i not in axes and a.shape[i] > 1]
+    if kept and a.size > BLOCK:
+        axis = max(kept, key=lambda i: a.shape[i])
+        step = max(1, BLOCK // (a.size // a.shape[axis]))
+        if step < a.shape[axis]:
+            if weights is not None:
+                weights = np.broadcast_to(weights, a.shape)
+            cut = [(slice(None),) * axis + (slice(i, i + step),) for i in range(0, a.shape[axis], step)]
+            return np.concatenate([reduce_array(a[c], axes, stat, None if weights is None else weights[c])
+                                   for c in cut], axis=axis)
+    a = a.astype("float64", copy=False)
     valid = ~np.isnan(a)
     count = valid.sum(axis=axes, keepdims=True)
     with warnings.catch_warnings(), np.errstate(invalid="ignore", divide="ignore"):

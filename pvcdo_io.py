@@ -20,6 +20,8 @@ import numpy as np
 
 os.environ.setdefault("HDF5_USE_FILE_LOCKING", "FALSE")
 
+VERSION = "2.0.0.dev1"                 # keep equal to pyproject.toml
+
 
 class ToolError(Exception):
     """An error to report to the user without a traceback."""

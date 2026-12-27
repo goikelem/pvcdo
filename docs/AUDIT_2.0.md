@@ -1,0 +1,57 @@
+# PVCdo 2.0 audit, test and benchmark report (development release 2.0.0.dev1)
+
+## Scope
+Phases I to III of the v2.0 specification, plus output formats and viewer requests from the earlier
+round. The CLI, I/O, operator, NCO, GeoTIFF, shapefile and viewer code was read and/or exercised.
+`pvcdo_dump`, `pvcdo_table`, `pvcdo_text`, `pvcdo_info` and the Windows scripts were not audited in detail.
+
+## Fixed findings
+
+| Severity | Where | Problem and cause | Fix |
+|---|---|---|---|
+| Critical | pvcdo_io.write (no netCDF4) | Wrong values, no error: SciPy places scalars after record variables | Own SciPy writer with correct order; unlimited dimension kept |
+| High | pvcdo_ops._align | `sub a -timmean a` and other single-step operands crashed | Broadcast size-1 dimensions |
+| High | pvcdo_ops.reduce_array | Out of memory on large files: several full float64 copies | Block-wise reduction |
+| High | pvcdo_nco.compute | ncra/ncwa took the last time; NCO averages it | Mean time coordinate |
+| High | pvcdo_ops.reduce_data | time_bnds after a time statistic covered only the last step | Bounds span the period (CDO) or are averaged (NCO) |
+| Medium | pvcdo_nco ncwa -w | A missing weight made the whole result missing | Cell is skipped, as NCO |
+| Medium | pvcdo_nco.subset | Repeated -d on one dimension applied one after another | Slabs are combined |
+| Medium | vertstd, vertvar | A 2-D field passed through unchanged, looking like a spread | 0 (or missing for n-1), as CDO |
+| Medium | setctomiss | Tolerance removed values near the constant | Exact comparison |
+| Medium | pvcdo_io time handling | `months since`, `years since`, Julian calendar rejected | Supported |
+| Medium | pvcdo_io.write | NetCDF-3 became NetCDF-4; compression was dropped | Flavour and zlib of the first input kept |
+
+`ncwa -a lat,lon` itself and `pvcdo -O -a lat,lon` (which runs ncwa; it is not CDO syntax) were
+correct for all records.
+
+## Open findings (not fixed)
+
+| Severity | Where | Problem | Proposed solution |
+|---|---|---|---|
+| High | pvcdo_io | Each variable is loaded whole; files larger than memory fail | Chunked (Dask) reading and writing |
+| Medium | pvcdo_io.decode_plan | Packed integers are written unpacked as float64 (larger files) | Keep or re-apply packing |
+| Medium | pvcdo_io | Chunk sizes are not preserved | Carry chunking into the encoding |
+| Medium | pvcdo_ops.reduce_data | No time_bnds are created when the input has none | Add bounds, as CDO does |
+| Medium | pvcdo_ops.area_weights | Weights come from cell centres; CF lat bounds are not used | Use bounds when present |
+| Low | period statistics | Date is the last step; CDO's default is the middle | Documented; `--timestat_date` option |
+
+Missing operators are listed in COMPATIBILITY.md.
+
+## Test results
+- Uploaded code: 49 passed with netCDF4; 3 failed without it (the SciPy writer).
+- This release: 112 passed (Python 3.12, fresh virtual environment with declared dependencies, Linux).
+- Linux installer: `install.sh --cli-only` installed and ran in an empty HOME.
+- Not run: Windows, Conda, Debian, viewer on a real display, the full installer with the viewer, real datasets.
+
+## Benchmark
+Synthetic 724 MB file (730 x 361 x 720, float32), one run each, shared container. Indicative only.
+
+| Command | Uploaded algorithm | This release | CDO 2.4.0 |
+|---|---|---|---|
+| timmean | killed, about 3.9 GB | 3.1 s, 1.06 GB | 0.6 s, 72 MB |
+| fldmean | killed, about 3.9 GB | 3.3 s, 1.05 GB | 0.6 s, 75 MB |
+| monsum | 3.6 s, 418 MB | 2.2 s, 361 MB | 0.4 s, 90 MB |
+
+## Not started
+Phases IV (rest) to X of the specification: remaining operators, reprojection and zonal statistics,
+climate and hydrology analysis (SPI, SPEI, trends, EOF), Dask, new GUI features, dependency diagnostics.

@@ -22,6 +22,7 @@ Other tools are called by name:
   pvcdo -outputtab,date,value -remapnn,lon=38.5_lat=13.5 in.nc > point.txt
 
   pvcdo --operators          list the operators
+  pvcdo --version            show the version
   pvcdo TOOL --help          options of one tool, e.g. pvcdo ncwa --help
 """
 from __future__ import annotations
@@ -96,6 +97,8 @@ def route(argv):
         return "dump", None, ["-h", argv[1]]                # pvcdo -h file.nc  =  ncdump -h file.nc
     if argv[0] in ("-h", "--help"):
         return "help", None, argv
+    if argv[0] == "--version":
+        return "version", None, argv
     if argv[0] == "ncdump":
         return "dump", None, argv[1:]
     if argv[0] == "--operators":
@@ -180,6 +183,9 @@ def run(argv):
             return None
         if kind == "help":
             print(__doc__)
+            return 0
+        if kind == "version":
+            print(f"pvcdo {pvcdo_io.VERSION}")
             return 0
         if kind == "operators":
             print(pvcdo_cdo.usage())

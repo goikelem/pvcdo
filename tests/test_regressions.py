@@ -127,3 +127,15 @@ def test_format_and_compression_are_kept(tmp_path, flavour):
 def test_ymonsub(tmp_path, source):
     run("ymonsub", source, "-ymonmean", source, tmp_path / "o.nc")
     np.testing.assert_allclose(values(tmp_path / "o.nc"), np.where(np.isnan(VALUES), np.nan, 0), atol=1e-5)
+
+
+@pytest.mark.parametrize("stat", ["mean", "avg", "sum", "std1", "max"])
+@pytest.mark.parametrize("axes", [(0,), (1, 2)])
+def test_block_reduction_matches_one_pass(monkeypatch, stat, axes):
+    import pvcdo_ops as ops
+    values = RNG.normal(size=(13, 7, 11)).astype("float32")
+    values[RNG.random(values.shape) < 0.2] = np.nan
+    weights = RNG.random(values.shape)
+    whole = ops.reduce_array(values, axes, stat, weights)
+    monkeypatch.setattr(ops, "BLOCK", 20)
+    np.testing.assert_allclose(ops.reduce_array(values, axes, stat, weights), whole, rtol=1e-12)

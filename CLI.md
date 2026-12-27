@@ -334,12 +334,22 @@ Accumulations (such as rainfall totals) and time statistics are refused; write t
 Use the mouse wheel or **Zoom in** / **Zoom out**; **Full extent** resets. Open several dated `.tif`
 files together (`pvcdo rain_2026.09.*.tif`) and click the map to plot the time series.
 
+## Added in 2.0
+
+`seasmean` (and the other `seas*`), `selday,D`, `ymonadd`, `ymonsub`, `showlevel`, `pvcdo --version`.
+See docs/COMPATIBILITY.md.
+
+```bash
+pvcdo ymonsub rain.nc -ymonmean rain.nc anomaly.nc
+```
+
 ## Differences from CDO
 
 Compare with `pytest tests/test_reference.py` (needs CDO and NCO installed).
 
 - Time statistics carry the **last** date of the period. CDO's default is the middle; its
   `--timestat_date last` gives the same dates as pvcdo.
+- The NCO-style `ncra` and `ncwa` average the time coordinate, as NCO does.
 - `ymon*` output runs January to December. With less than a year of data CDO may start at another month.
 - `remapnn` leaves points outside the source grid missing; CDO fills them from the nearest cell.
   A target point exactly halfway between two cells may take a different one.
