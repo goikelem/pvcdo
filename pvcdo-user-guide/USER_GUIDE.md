@@ -700,7 +700,7 @@ The command keeps every grid point inside the box and rewrites the coordinate ar
 ### 13.4a By shapefile — maskregion
 
 ```bash
-pvcdo -O maskregion,Jeffara_tba.shp Jeffara_cropped.nc Jeffara_masked.nc
+pvcdo -O maskregion,shapefile.shp input.nc masked_output.nc
 ```
 
 Keeps the values inside the polygons and sets every cell outside them to missing. The grid itself is not cut, so combine it with `sellonlatbox` first when you also want a smaller file (`pvcdo -O sellonlatbox,... in.nc box.nc`, then `maskregion`), or chain them: `pvcdo -O maskregion,area.shp -sellonlatbox,9.5,14,31.7,34.2 in.nc out.nc`.
