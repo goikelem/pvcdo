@@ -43,6 +43,7 @@ class Var:
         self.dtype = np.dtype(dtype) if dtype is not None else self._mem
         self.fill = fill            # value that stands for NaN on disk
         self.ondisk = np.dtype(ondisk) if ondisk is not None else self.dtype
+        self.compression = {}       # zlib settings of the file it was read from
 
     @property
     def data(self):
@@ -73,13 +74,17 @@ class Var:
     def loaded(self):
         return self._data is not None
 
+    def _keep(self, other):
+        other.compression = dict(self.compression)
+        return other
+
     def copy(self, data=None, dims=None):
         dims = self.dims if dims is None else dims
         if data is None and self._data is None:         # still on disk: share the reader
-            return Var(dims, None, dict(self.attrs), self.dtype, self.fill, loader=self._loader,
-                       shape=self._shape, mem_dtype=self._mem, ondisk=self.ondisk)
-        return Var(dims, self.data.copy() if data is None else data,
-                   dict(self.attrs), self.dtype, self.fill, ondisk=self.ondisk)
+            return self._keep(Var(dims, None, dict(self.attrs), self.dtype, self.fill, loader=self._loader,
+                       shape=self._shape, mem_dtype=self._mem, ondisk=self.ondisk))
+        return self._keep(Var(dims, self.data.copy() if data is None else data,
+                   dict(self.attrs), self.dtype, self.fill, ondisk=self.ondisk))
 
     def take(self, axis, idx):
         """Values at idx along axis. Reads only those values when the variable is still on disk."""
@@ -87,11 +92,11 @@ class Var:
         if self._data is None and hasattr(self._loader, "take"):
             shape = list(self._shape)
             shape[axis] = idx.size
-            return Var(self.dims, None, dict(self.attrs), self.dtype, self.fill,
+            return self._keep(Var(self.dims, None, dict(self.attrs), self.dtype, self.fill,
                        loader=self._loader.take(axis, idx), shape=shape,
-                       mem_dtype=self._mem, ondisk=self.ondisk)
-        return Var(self.dims, np.take(self.data, idx, axis=axis), dict(self.attrs),
-                   self.dtype, self.fill, ondisk=self.ondisk)
+                       mem_dtype=self._mem, ondisk=self.ondisk))
+        return self._keep(Var(self.dims, np.take(self.data, idx, axis=axis), dict(self.attrs),
+                   self.dtype, self.fill, ondisk=self.ondisk))
 
 
 class Data:
@@ -100,6 +105,7 @@ class Data:
         self.attrs = dict(attrs or {})
         self.unlimited = set(unlimited)
         self.source = None                  # file this was read from, if any
+        self.flavour = None                 # NetCDF format to write, taken from the first input
 
     @property
     def sizes(self) -> dict:
@@ -225,6 +231,10 @@ def encode(v: Var):
 
 
 # ----------------------------------------------------------------------- I/O --
+def _have_backend() -> bool:
+    return any(importlib.util.find_spec(m) for m in ("netCDF4", "h5netcdf"))
+
+
 def _have_xarray() -> bool:
     try:
         import xarray  # noqa: F401
@@ -404,12 +414,15 @@ def _read_xarray(p: Path) -> Data:
                unlimited=ds.encoding.get("unlimited_dims", ()))
     for name, v in ds.variables.items():
         dtype = np.dtype(v.dtype)
+        packing = {k: v.encoding[k] for k in ("zlib", "complevel", "shuffle") if k in v.encoding}
         if dtype.kind not in "iuf" or v.size <= LAZY_ABOVE:
             out.vars[str(name)] = decode(v.dims, v.values, v.attrs)
+            out.vars[str(name)].compression = packing
             continue
         plan = decode_plan(dtype, v.attrs)
         out.vars[str(name)] = Var(v.dims, None, plan.attrs, plan.dtype, plan.fill,
                                   loader=_Lazy(v, plan), shape=v.shape, mem_dtype=plan.mem, ondisk=dtype)
+        out.vars[str(name)].compression = packing
     return out
 
 
@@ -526,6 +539,26 @@ def _for_classic(data: Data) -> Data:
     return out
 
 
+def netcdf_flavour(path):
+    """Format to write so that the output matches this input file, or None."""
+    kind = {"NetCDF": "netcdf3", "NetCDF2": "classic", "NetCDF4": "netcdf4"}
+    p = Path(path).expanduser()
+    if not p.is_file():
+        return None
+    with open(p, "rb") as fh:
+        head = fh.read(8)
+    if not (head[:3] == b"CDF" or head == HDF5_MAGIC) or p.suffix.lower() not in (".nc", ".nc4", ".cdf"):
+        return None
+    if head == HDF5_MAGIC:
+        try:
+            import netCDF4
+            with netCDF4.Dataset(str(p)) as nc:
+                return "netcdf4_classic" if nc.data_model == "NETCDF4_CLASSIC" else None
+        except Exception:
+            return None
+    return kind.get(file_format(p))
+
+
 def write(data: Data, path, overwrite=False, fmt=None) -> None:
     """Write atomically. fmt: None (from the file name), 'classic', 'netcdf4', 'zarr', 'gtiff' or 'grib'."""
     p = Path(path).expanduser()
@@ -541,8 +574,12 @@ def write(data: Data, path, overwrite=False, fmt=None) -> None:
     data.sizes                                  # validate before touching disk
     gtiff = fmt == "gtiff"
     zarr = fmt == "zarr" or (fmt is None and suffix == ".zarr")
-    if fmt == "classic":
+    if fmt in ("classic", "netcdf3", "netcdf4_classic"):
         data = _for_classic(data)
+    if fmt is None and data.flavour and suffix in (".nc", ".cdf") and _have_backend():
+        fmt = data.flavour
+        if fmt != "netcdf4":
+            data = _for_classic(data)
     if zarr and not _have_xarray():
         raise ToolError("Zarr output needs xarray and zarr")
     if zarr and p.exists() and not (p / ".zgroup").exists() and not (p / "zarr.json").exists():
@@ -560,7 +597,7 @@ def write(data: Data, path, overwrite=False, fmt=None) -> None:
             write_geotiff(data, tmp)
         # without netCDF4 / h5netcdf, xarray falls back to scipy and corrupts record data
         # next to a scalar variable (such as 'crs'); _write_scipy handles that case
-        elif zarr or (_have_xarray() and any(importlib.util.find_spec(m) for m in ("netCDF4", "h5netcdf"))):
+        elif zarr or (_have_xarray() and _have_backend()):
             _write_xarray(data, tmp, zarr, fmt)
         else:
             if fmt == "netcdf4":
@@ -593,25 +630,51 @@ def _write_xarray(data: Data, path: Path, zarr: bool, fmt) -> None:
         variables[name] = xr.Variable(v.dims, arr, attrs)
         if "_FillValue" not in attrs:
             encoding[name] = {"_FillValue": None}
+        if v.compression.get("zlib") and v.dims and fmt != "classic":
+            encoding.setdefault(name, {}).update(v.compression)
     ds = xr.Dataset(variables, attrs=data.attrs)
     if zarr:
         ds.to_zarr(path, mode="w")
         return
     kw = {}
-    if fmt in ("classic", "netcdf4"):
-        kw["format"] = {"classic": "NETCDF3_64BIT", "netcdf4": "NETCDF4"}[fmt]
+    formats = {"classic": "NETCDF3_64BIT", "netcdf4": "NETCDF4", "netcdf3": "NETCDF3_CLASSIC",
+               "netcdf4_classic": "NETCDF4_CLASSIC"}
+    if fmt in formats:
+        kw["format"] = formats[fmt]
     unlimited = [d for d in data.unlimited if d in ds.dims]
+    if fmt in ("classic", "netcdf3", "netcdf4_classic"):
+        unlimited = unlimited[:1]                   # these formats allow one record dimension
     ds.to_netcdf(path, encoding=encoding, unlimited_dims=unlimited, **kw)
 
 
-def _write_scipy(data: Data, path: Path) -> None:
+def _scipy_writer():
+    """scipy.io.netcdf_file with its variable order corrected. SciPy places scalar variables
+    after the record variables, where they overwrite part of the second record."""
     from scipy.io import netcdf_file
+    from scipy.io._netcdf import ABSENT, NC_VARIABLE
+
+    class Writer(netcdf_file):
+        def _write_var_array(self):
+            if not self.variables:
+                self.fp.write(ABSENT)
+                return
+            self.fp.write(NC_VARIABLE)
+            self._pack_int(len(self.variables))
+            names = sorted(self.variables, key=lambda n: bool(self.variables[n].isrec))
+            for name in names:
+                self._write_var_metadata(name)
+            self.__dict__["_recsize"] = sum(v._vsize for v in self.variables.values() if v.isrec)
+            for name in names:
+                self._write_var_data(name)
+
+    return Writer
+
+
+def _write_scipy(data: Data, path: Path) -> None:
+    netcdf_file = _scipy_writer()
     sizes = data.sizes
     record = next((d for d in sizes if d in data.unlimited
                    and all(d not in v.dims or v.dims[0] == d for v in data.vars.values())), None)
-    # scipy corrupts record data when the file also holds a scalar variable
-    if any(not v.dims for v in data.vars.values()):
-        record = None
     with netcdf_file(str(path), "w", version=2) as f:
         for k, v in data.attrs.items():
             setattr(f, k, v)
@@ -646,7 +709,7 @@ _MONTH_DAYS = {"noleap": (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31),
                "360_day": (30,) * 12}
 _CALENDARS = {"standard": None, "gregorian": None, "proleptic_gregorian": None, "": None,
               "noleap": "noleap", "365_day": "noleap", "all_leap": "all_leap",
-              "366_day": "all_leap", "360_day": "360_day"}
+              "366_day": "all_leap", "360_day": "360_day", "julian": "julian"}
 _UNITS_RE = re.compile(r"^\s*(\w+?)s?\s+since\s+(-?\d+)-(\d+)-(\d+)"
                        r"(?:[ T_]+(\d+)(?::(\d+))?(?::(\d+(?:\.\d*)?))?)?"
                        r"\s*(?:Z|UTC|GMT|([+-]?)(\d{1,2})(?::?(\d{2}))?)?\s*$", re.I)
@@ -665,6 +728,10 @@ def date_to_seconds(date, calendar=None) -> float:
     cal = _calendar(calendar)
     if cal is None:
         days = _dt.date(y, mo, d).toordinal()
+    elif cal == "julian":
+        a = (14 - mo) // 12
+        yy, mm = y + 4800 - a, mo + 12 * a - 3
+        days = d + (153 * mm + 2) // 5 + 365 * yy + yy // 4 - 32083
     else:
         months = _MONTH_DAYS[cal]
         days = y * sum(months) + sum(months[:mo - 1]) + d - 1
@@ -680,6 +747,12 @@ def seconds_to_date(seconds, calendar=None):
     if cal is None:
         date = _dt.date.fromordinal(days)
         return date.year, date.month, date.day, h, mi, s
+    if cal == "julian":
+        c = days + 32082
+        yy = (4 * c + 3) // 1461
+        e = c - 1461 * yy // 4
+        mm = (5 * e + 2) // 153
+        return yy - 4800 + mm // 10, mm + 3 - 12 * (mm // 10), e - (153 * mm + 2) // 5 + 1, h, mi, s
     months = _MONTH_DAYS[cal]
     y, doy = divmod(days, sum(months))
     mo = 0
@@ -687,6 +760,27 @@ def seconds_to_date(seconds, calendar=None):
         doy -= months[mo]
         mo += 1
     return y, mo + 1, doy + 1, h, mi, s
+
+
+def _month_dates(values, units, calendar):
+    """Dates for 'months since' / 'years since': whole calendar steps only."""
+    m = _UNITS_RE.match(str(units))
+    per = {"month": 1, "year": 12}[m.group(1).lower()]
+    steps = np.asarray(values, dtype="float64") * per
+    if not np.all(steps == np.round(steps)):
+        raise ToolError(f"fractional values with time units '{units}' have no exact date")
+    out = []
+    for step in steps.astype(int):
+        y, mo = divmod(int(m[2]) * 12 + int(m[3]) - 1 + int(step), 12)
+        day = int(m[4])
+        while True:                                 # 31 January + 1 month -> end of February
+            date = (y, mo + 1, day, int(m[5] or 0), int(m[6] or 0), int(float(m[7] or 0)))
+            if seconds_to_date(date_to_seconds((y, mo + 1, 1, 0, 0, 0), calendar)
+                               + (day - 1) * 86400, calendar)[1] == mo + 1:
+                break
+            day -= 1
+        out.append(date)
+    return out
 
 
 def parse_units(units):
@@ -730,8 +824,13 @@ def dates(data: Data):
             text = (row.tobytes() if row.ndim else bytes(row)).decode()
             out.append(tuple(int(x) for x in re.findall(r"\d+", text)[:6]))
         return v.dims[0], out
-    step, ref = parse_units(v.attrs["units"])
     cal = v.attrs.get("calendar")
+    match = _UNITS_RE.match(str(v.attrs["units"]))
+    if match and match.group(1).lower() in ("month", "year"):
+        if not np.all(np.isfinite(v.data)):
+            raise ToolError("time coordinate contains missing values")
+        return v.dims[0], _month_dates(v.data, v.attrs["units"], cal)
+    step, ref = parse_units(v.attrs["units"])
     base = date_to_seconds(ref, cal)
     if not np.all(np.isfinite(v.data)):
         raise ToolError("time coordinate contains missing values")

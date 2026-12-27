@@ -15,7 +15,7 @@ import pvcdo_geo as geo
 import pvcdo_info as info
 import pvcdo_ops as ops
 from pvcdo_table import table
-from pvcdo_io import GRIB_SUFFIXES, ToolError, _is_grib, atomic, close_all, dates, find_time, read, write
+from pvcdo_io import GRIB_SUFFIXES, ToolError, _is_grib, atomic, close_all, dates, find_time, netcdf_flavour, read, write
 
 OPERATORS: dict = {}          # name -> (function, number of inputs (-1 = any), writes a file, help)
 
@@ -78,6 +78,13 @@ def _showname(d, p):
     print(" " + " ".join(ops.field_names(d[0])))
 
 
+@operator("showlevel", out=False, help="list vertical levels")
+def _showlevel(d, p):
+    _none(p)
+    dim = ops.level_dim(d[0])
+    print(" " + " ".join("%g" % x for x in d[0].vars[dim].data))
+
+
 @operator("ntime", out=False, help="number of time steps")
 def _ntime(d, p):
     _none(p)
@@ -119,6 +126,13 @@ def _merge(d, p):
             return _mergetime(d, p)
         return geo.merge_layers(d)
     return ops.merge(d)
+
+
+for _name in ("add", "sub"):
+    def _ymon(d, p, n=_name):
+        _none(p)
+        return ops.by_month(d[0], d[1], n)
+    operator("ymon" + _name, 2, help=f"{_name} the value of the same calendar month of file 2")(_ymon)
 
 
 @operator("selname", help="selname,VAR,...")
@@ -184,6 +198,12 @@ def _seldate(d, p):
     return _select_time(d[0], lambda t: days[0] <= t[:3] <= days[-1])
 
 
+@operator("selday", help="selday,D,...  (day of month)")
+def _selday(d, p):
+    days = set(_numbers(p, kind=int))
+    return _select_time(d[0], lambda t: t[2] in days)
+
+
 @operator("sellevel", help="sellevel,VALUE,...")
 def _sellevel(d, p):
     dim = ops.level_dim(d[0])
@@ -238,7 +258,13 @@ def _misstoc(d, p):
 @operator("setctomiss", help="setctomiss,C: C -> missing")
 def _ctomiss(d, p):
     c = _numbers(p, 1)[0]
-    return ops.map_fields(d[0], lambda a: np.where(np.isclose(a, c, rtol=1e-6, atol=0), np.nan, a))
+    out = d[0].copy()
+    for name in ops.field_names(out):
+        v = out.vars[name]
+        same = v.data == (v.data.dtype.type(c) if v.data.dtype.kind == "f" else c)
+        if same.any():
+            v.data = np.where(same, np.nan, v.data.astype(v.data.dtype if v.data.dtype.kind == "f" else "float64"))
+    return out
 
 
 @operator("setrtomiss", help="setrtomiss,MIN,MAX: range -> missing")
@@ -264,6 +290,7 @@ _PERIODS = {
     "day": lambda t: t[:3],
     "ymon": lambda t: (t[1],),
     "yday": lambda t: (t[1], t[2]),
+    "seas": lambda t: (t[0] + (t[1] == 12), t[1] % 12 // 3),      # DJF, MAM, JJA, SON
 }
 
 
@@ -304,7 +331,15 @@ def _register_stats():
 
         def vert(d, p, s=stat):
             _none(p)
-            return ops.reduce_data(d[0], [ops.level_dim(d[0])], s)
+            dim = ops.level_dim(d[0])
+            out = ops.reduce_data(d[0], [dim], s)
+            if s.startswith(("std", "var")):        # one level only: as CDO, 0 (or missing for n-1)
+                for name in ops.field_names(d[0]):
+                    v = out.vars[name]
+                    if dim not in v.dims:
+                        one = np.nan if s.endswith("1") else 0.0
+                        v.data = np.where(np.isnan(v.data), np.nan, one).astype(v.data.dtype)
+            return out
 
         def ens(d, p, s=stat):
             _none(p)
@@ -446,11 +481,13 @@ def run(argv, history="") -> int:
             raise ToolError("not enough input files")
         return func(inputs, params)
 
+    first = next((a for a in args if not a.startswith("-")), None)
     result = evaluate(func, nin, params, args)
     if args:
         raise ToolError(f"unexpected extra arguments: {' '.join(args)}")
     if has_out:
         if history:
             result.attrs["history"] = "\n".join(filter(None, [history, str(result.attrs.get("history", ""))]))
+        result.flavour = netcdf_flavour(first) if first else None
         write(result, outfile, overwrite=overwrite, fmt=fmt)
     return 0

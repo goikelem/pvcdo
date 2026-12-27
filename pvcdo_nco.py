@@ -7,7 +7,7 @@ from __future__ import annotations
 import numpy as np
 
 import pvcdo_ops as ops
-from pvcdo_io import Data, ToolError, Var, read, write
+from pvcdo_io import Data, ToolError, Var, netcdf_flavour, read, write
 
 COMMON = {"-O": "overwrite", "-A": "append", "-h": "nohistory", "-4": "nc4", "-3": "nc3",
           "-o": ("output",), "--output": ("output",)}
@@ -89,13 +89,18 @@ def subset(data: Data, opts) -> Data:
         data = ops.select_variables(data, names, exclude=opts.get("exclude", False))
     elif opts.get("exclude"):
         raise ToolError("-x needs -v")
-    for slab in opts.get("hyperslab", []):
-        data = hyperslab(data, slab)
+    slabs: dict = {}
+    for text in opts.get("hyperslab", []):
+        dim, index = slab_indices(data, text)
+        slabs.setdefault(dim, []).append(index)
+    for dim, found in slabs.items():
+        data = ops.isel(data, dim, found[0] if len(found) == 1 else np.unique(np.concatenate(found)))
     return data
 
 
-def hyperslab(data: Data, text: str) -> Data:
-    """dim,min[,max[,stride]]: integers are 0-based indices, decimals coordinate values."""
+def slab_indices(data: Data, text: str):
+    """dim,min[,max[,stride]] -> (dim, indices). Integers are 0-based indices, decimals
+    coordinate values."""
     parts = text.split(",")
     if not 2 <= len(parts) <= 4:
         raise ToolError(f"bad hyperslab '{text}'")
@@ -112,7 +117,7 @@ def hyperslab(data: Data, text: str) -> Data:
                 raise ToolError(f"'{dim}' has no coordinate values")
             coord = data.vars[dim].data.astype(float)
             if len(parts) == 2:                              # nearest point
-                return ops.isel(data, dim, np.array([np.abs(coord - float(lo)).argmin()]))
+                return dim, np.array([np.abs(coord - float(lo)).argmin()])
             a = float(lo) if lo else -np.inf
             b = float(hi) if hi else np.inf
             inside = (coord >= a) & (coord <= b) if a <= b else (coord >= a) | (coord <= b)
@@ -127,7 +132,7 @@ def hyperslab(data: Data, text: str) -> Data:
         raise ToolError(f"bad hyperslab '{text}' (dates and units strings are not supported)") from exc
     if stride < 1:
         raise ToolError("stride must be positive")
-    return ops.isel(data, dim, idx[::stride])
+    return dim, idx[::stride]
 
 
 def _stat(opts):
@@ -267,7 +272,7 @@ def compute(tool, opts, inputs) -> Data:
         rec = ops.record_dim(inputs[0])
         joined = inputs[0] if len(inputs) == 1 else ops.concat(inputs, rec)
         joined.unlimited.add(rec)
-        return joined if tool == "ncrcat" else ops.reduce_data(joined, [rec], _stat(opts))
+        return joined if tool == "ncrcat" else ops.reduce_data(joined, [rec], _stat(opts), mean_time=True)
     if tool in ("nces", "ncea"):
         return ops.ensemble(inputs, _stat(opts))
     if tool == "ncecat":
@@ -321,7 +326,9 @@ def compute(tool, opts, inputs) -> Data:
                 v = data.vars[name]
                 if set(v.dims) & set(dims) and not set(weights.dims) <= set(v.dims):
                     raise ToolError(f"weight '{opts['weight']}' does not conform to '{name}'")
-        out = ops.reduce_data(data, dims, _stat(opts), weights)
+        if weights is not None and weights.data.dtype.kind == "f":
+            weights = weights.copy(data=np.nan_to_num(weights.data, nan=0.0))
+        out = ops.reduce_data(data, dims, _stat(opts), weights, mean_time=True)
         for v in out.vars.values():                      # ncwa removes the dimensions
             axes = tuple(i for i, d in enumerate(v.dims) if d in dims)
             if axes:
@@ -425,5 +432,6 @@ def run(tool, argv, history="") -> int:
             result, overwrite = base, True
     if history and not opts.get("nohistory"):
         result.attrs["history"] = "\n".join(filter(None, [history, str(result.attrs.get("history", ""))]))
+    result.flavour = netcdf_flavour(files[0])
     write(result, target, overwrite=overwrite, fmt=fmt)
     return 0

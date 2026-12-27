@@ -203,11 +203,12 @@ def _result(v: Var, values, stat) -> Var:
     return out
 
 
-def reduce_data(data: Data, dims, stat, weights: Var | None = None) -> Data:
+def reduce_data(data: Data, dims, stat, weights: Var | None = None, mean_time=False) -> Data:
     """Statistic over dims for every field. Reduced dimensions stay with length 1.
 
-    Coordinates along a reduced dimension are averaged, except time, which takes
-    the last contributing value.
+    Coordinates along a reduced dimension are averaged. Time takes the last
+    contributing value (CDO --timestat_date last), or the mean with mean_time (NCO).
+    CF time bounds then span the whole period (CDO), or are averaged (NCO).
     """
     dims = [d for d in dims]
     for d in dims:
@@ -215,6 +216,7 @@ def reduce_data(data: Data, dims, stat, weights: Var | None = None) -> Data:
             raise ToolError(f"no dimension '{d}'")
     fields = set(field_names(data))
     time = find_time(data)
+    bounds = str(data.vars[time].attrs.get("bounds", "")) if time else ""
     out = Data(attrs=dict(data.attrs), unlimited=set(data.unlimited))
     for name, v in data.vars.items():
         axes = [i for i, d in enumerate(v.dims) if d in dims]
@@ -225,6 +227,10 @@ def reduce_data(data: Data, dims, stat, weights: Var | None = None) -> Data:
             out.vars[name] = _result(v, reduce_array(v.data, axes, stat, w), stat)
             if time and data.vars[time].dims[0] in dims and data.vars[time].dims[0] in v.dims:
                 out.vars[name].attrs["cell_methods"] = f"time: {stat}"    # CF: processed over time
+        elif mean_time and v.kind in "iuf" and (name == time or name == bounds):
+            out.vars[name] = _result(v, reduce_array(v.data, axes, "mean"), "mean")
+        elif name == bounds and v.ndim == 2 and v.kind in "iuf" and axes == [0]:
+            out.vars[name] = v.copy(data=np.array([[v.data[0, 0], v.data[-1, -1]]], dtype=v.data.dtype))
         elif name == time or v.kind not in "iuf" or "time" in name.lower():
             values = v.data
             for i in axes:
@@ -246,7 +252,7 @@ def _align(w: Var, v: Var):
         arr = arr.squeeze(tuple(w.dims.index(d) for d in extra))
     kept = [d for d in w.dims if d in v.dims]
     arr = np.transpose(arr, [kept.index(d) for d in present])
-    shape = [v.data.shape[i] if d in present else 1 for i, d in enumerate(v.dims)]
+    shape = [arr.shape[present.index(d)] if d in present else 1 for d in v.dims]   # size 1 broadcasts
     return np.broadcast_to(arr.reshape(shape), v.data.shape)
 
 
@@ -403,6 +409,35 @@ def binary(a: Data, b: Data, op: str, by_order=False) -> Data:
             res = BINARY[op](va.data.astype("float64"), np.asarray(other, dtype="float64"))
         res[~np.isfinite(res)] = np.nan
         out.vars[na] = _result(va, res, op)
+    return out
+
+
+def by_month(data: Data, climatology: Data, op: str) -> Data:
+    """ymonadd / ymonsub: combine every step with the step of the same month in climatology."""
+    tdim, stamps = dates(data)
+    months = [t[1] for t in dates(climatology)[1]]
+    if len(set(months)) != len(months):
+        raise ToolError("the second file must hold at most one time step per calendar month")
+    absent = sorted({t[1] for t in stamps} - set(months))
+    if absent:
+        raise ToolError(f"the second file has no values for month(s) {', '.join(map(str, absent))}")
+    cdim = dates(climatology)[0]
+    index = np.array([months.index(t[1]) for t in stamps])
+    matched = isel(climatology, cdim, index)
+    out = binary(isel(data, tdim, slice(None)), _like_time(matched, data, cdim, tdim), op, by_order=True)
+    return out
+
+
+def _like_time(other: Data, ref: Data, cdim: str, tdim: str) -> Data:
+    """other with the time dimension and time values of ref, so that the grids compare equal."""
+    out = other.copy()
+    for v in out.vars.values():
+        v.dims = tuple(tdim if d == cdim else d for d in v.dims)
+    name, target = find_time(out), find_time(ref)
+    if name:
+        del out.vars[name]
+    out.vars[target] = ref.vars[target].copy()
+    out.unlimited = set(ref.unlimited)
     return out
 
 
