@@ -139,3 +139,51 @@ def test_block_reduction_matches_one_pass(monkeypatch, stat, axes):
     whole = ops.reduce_array(values, axes, stat, weights)
     monkeypatch.setattr(ops, "BLOCK", 20)
     np.testing.assert_allclose(ops.reduce_array(values, axes, stat, weights), whole, rtol=1e-12)
+
+
+@pytest.mark.parametrize("stat", ["mean", "avg", "sum", "min", "max", "std", "std1", "var", "var1", "rms"])
+@pytest.mark.parametrize("axes", [(0,), (1, 2), (0, 1, 2)])
+def test_streamed_reduction_matches_in_memory(monkeypatch, tmp_path, stat, axes):
+    import pvcdo_ops as ops
+    values = RNG.normal(5, 2, (23, 7, 11))
+    values[RNG.random(values.shape) < 0.2] = np.nan
+    values[:, 0, 0] = np.nan                  # never valid
+    values[:9, 1, 1] = np.nan                 # whole first slabs missing
+    values[:, 2, 2] = 4.0                     # complete column
+    weights = RNG.random(values.shape)
+    expected = ops.reduce_array(values, axes, stat, weights)
+    monkeypatch.setattr(ops, "BLOCK", 200)    # 2 time steps per slab
+    stored = io.Var(("t", "y", "x"), loader=_Slabs(values), shape=values.shape, mem_dtype="float64")
+    np.testing.assert_allclose(ops.reduce_stored(stored, axes, stat, weights), expected, rtol=1e-10, atol=1e-12)
+    assert not stored.loaded                  # never read as a whole
+
+
+class _Slabs:
+    def __init__(self, values):
+        self.values = values
+
+    def __call__(self):
+        return self.values
+
+    def take(self, axis, idx):
+        return _Slabs(np.take(self.values, idx, axis))
+
+
+@pytest.mark.parametrize("operator", ["timmean", "timstd", "timmax", "monsum", "fldmean", "zonsum"])
+def test_commands_give_the_same_result_when_streaming(monkeypatch, tmp_path, operator):
+    import pvcdo_ops as ops
+    values_ = RNG.gamma(1, 5, (400, 20, 20)).astype("float32")        # above LAZY_ABOVE
+    values_[RNG.random(values_.shape) < 0.1] = np.nan
+    data = _data(values_[:, :3, :4], times=np.arange(400))
+    data.vars["lat"] = io.Var(("lat",), np.linspace(-20, 20, 20), {"units": "degrees_north"})
+    data.vars["lon"] = io.Var(("lon",), np.arange(20.0), {"units": "degrees_east"})
+    data.vars["pr"] = io.Var(("time", "lat", "lon"), values_, {"units": "mm"}, fill=-9999.0)
+    io.write(data, tmp_path / "in.nc")
+    run(operator, tmp_path / "in.nc", tmp_path / "whole.nc")
+    monkeypatch.setattr(ops, "BLOCK", 4000)                              # 10 time steps per slab
+    calls = []
+    original = ops.reduce_stored
+    monkeypatch.setattr(ops, "reduce_stored", lambda *a: calls.append(1) or original(*a))
+    run(operator, tmp_path / "in.nc", tmp_path / "streamed.nc")
+    assert calls
+    np.testing.assert_allclose(values(tmp_path / "streamed.nc"), values(tmp_path / "whole.nc"), rtol=1e-6)

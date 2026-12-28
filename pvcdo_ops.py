@@ -205,9 +205,82 @@ def reduce_array(a, axes, stat, weights=None):
     return np.where(bad, np.nan, res)
 
 
+def reduce_stored(v: Var, axes, stat, weights=None):
+    """reduce_array for a variable still on disk, reading it in slabs along its first
+    dimension (normally time), so memory does not grow with the length of the record."""
+    if stat not in STATS:
+        raise ToolError(f"unknown statistic '{stat}'")
+    axes = tuple(axes)
+    n = v.shape[0]
+    step = max(1, BLOCK // max(1, int(np.prod(v.shape[1:]))))
+    slabs = [slice(i, min(i + step, n)) for i in range(0, n, step)]
+
+    def read(s):
+        a = v.take(0, np.arange(s.start, s.stop)).data
+        return a, None if weights is None else np.broadcast_to(weights, v.shape)[s]
+
+    if 0 not in axes:                               # every slab is reduced on its own
+        parts = []
+        for s in slabs:
+            a, w = read(s)
+            parts.append(reduce_array(a, axes, stat, w))
+        return np.concatenate(parts, axis=0)
+
+    # the first dimension is reduced: keep running totals (Chan's method for the variance)
+    count = total = mean = m2 = square = low = high = 0
+    for s in slabs:
+        a, w = read(s)
+        a = np.asarray(a, dtype="float64")
+        valid = ~np.isnan(a)
+        c = valid.sum(axis=axes, keepdims=True)
+        first = s.start == 0
+        if stat in ("min", "max"):
+            fn = np.fmin if stat == "min" else np.fmax          # these ignore NaN
+            part = fn.reduce(a, axis=axes, keepdims=True)
+            low = part if first else fn(low, part)
+        elif stat == "sum":
+            total = total + np.where(valid, a, 0).sum(axis=axes, keepdims=True)
+        else:
+            w = np.where(valid, 1.0 if w is None else w, 0.0)
+            filled = np.where(valid, a, 0.0)
+            wsum = w.sum(axis=axes, keepdims=True)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                slab_mean = (w * filled).sum(axis=axes, keepdims=True) / wsum
+                slab_mean = np.where(wsum > 0, slab_mean, 0.0)
+                delta = slab_mean - mean
+                both = total + wsum
+                share = np.where(both > 0, wsum / both, 0.0)
+                m2 = m2 + (w * (filled - slab_mean) ** 2).sum(axis=axes, keepdims=True) \
+                    + delta ** 2 * total * share
+                mean = mean + delta * share
+                square = square + (w * filled ** 2).sum(axis=axes, keepdims=True)
+                total = both
+        count = count + c
+
+    bad = count == 0
+    with np.errstate(invalid="ignore", divide="ignore"):
+        if stat in ("min", "max"):
+            res = low
+        elif stat == "sum":
+            res = total
+        elif stat in ("mean", "avg"):
+            res = np.where(total > 0, mean, np.nan)
+        elif stat == "rms":
+            res = np.sqrt(square / total)
+        else:
+            res = m2 / total
+            if stat.endswith("1"):
+                res = np.where(count > 1, res * count / (count - 1), np.nan)
+            if stat.startswith("std"):
+                res = np.sqrt(res)
+    if stat == "avg":
+        bad = count < int(np.prod([v.shape[i] for i in axes]))
+    return np.where(bad, np.nan, res)
+
+
 def _result(v: Var, values, stat) -> Var:
     out = v.copy(data=values)
-    if values.dtype.kind == "f" and v.data.dtype == np.float32:
+    if values.dtype.kind == "f" and v.mem_dtype == np.float32:
         out.data = values.astype("float32")
         out.dtype = np.dtype("float32")
     else:
@@ -238,7 +311,9 @@ def reduce_data(data: Data, dims, stat, weights: Var | None = None, mean_time=Fa
             out.vars[name] = v.copy()
         elif name in fields:
             w = None if weights is None else _align(weights, v)
-            out.vars[name] = _result(v, reduce_array(v.data, axes, stat, w), stat)
+            big = not v.loaded and np.prod(v.shape) > BLOCK       # still on disk
+            values = reduce_stored(v, axes, stat, w) if big else reduce_array(v.data, axes, stat, w)
+            out.vars[name] = _result(v, values, stat)
             if time and data.vars[time].dims[0] in dims and data.vars[time].dims[0] in v.dims:
                 out.vars[name].attrs["cell_methods"] = f"time: {stat}"    # CF: processed over time
         elif mean_time and v.kind in "iuf" and (name == time or name == bounds):
@@ -267,7 +342,7 @@ def _align(w: Var, v: Var):
     kept = [d for d in w.dims if d in v.dims]
     arr = np.transpose(arr, [kept.index(d) for d in present])
     shape = [arr.shape[present.index(d)] if d in present else 1 for d in v.dims]   # size 1 broadcasts
-    return np.broadcast_to(arr.reshape(shape), v.data.shape)
+    return np.broadcast_to(arr.reshape(shape), v.shape)
 
 
 def area_weights(data: Data):

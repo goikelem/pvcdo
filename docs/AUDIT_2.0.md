@@ -11,7 +11,7 @@ round. The CLI, I/O, operator, NCO, GeoTIFF, shapefile and viewer code was read 
 |---|---|---|---|
 | Critical | pvcdo_io.write (no netCDF4) | Wrong values, no error: SciPy places scalars after record variables | Own SciPy writer with correct order; unlimited dimension kept |
 | High | pvcdo_ops._align | `sub a -timmean a` and other single-step operands crashed | Broadcast size-1 dimensions |
-| High | pvcdo_ops.reduce_array | Out of memory on large files: several full float64 copies | Block-wise reduction |
+| High | pvcdo_ops.reduce_array, reduce_stored | Out of memory on large files: whole variable plus several float64 copies | Read in slabs with running totals; block-wise reduction |
 | High | pvcdo_nco.compute | ncra/ncwa took the last time; NCO averages it | Mean time coordinate |
 | High | pvcdo_ops.reduce_data | time_bnds after a time statistic covered only the last step | Bounds span the period (CDO) or are averaged (NCO) |
 | Medium | pvcdo_nco ncwa -w | A missing weight made the whole result missing | Cell is skipped, as NCO |
@@ -28,7 +28,7 @@ correct for all records.
 
 | Severity | Where | Problem | Proposed solution |
 |---|---|---|---|
-| High | pvcdo_io | Each variable is loaded whole; files larger than memory fail | Chunked (Dask) reading and writing |
+| High | pvcdo_io, pvcdo_ops | Only time and space statistics of a single input stream from disk. Other operators (arithmetic, selection output, ncra over several files, mergetime) still hold whole variables | Stream those too, including writing |
 | Medium | pvcdo_io.decode_plan | Packed integers are written unpacked as float64 (larger files) | Keep or re-apply packing |
 | Medium | pvcdo_io | Chunk sizes are not preserved | Carry chunking into the encoding |
 | Medium | pvcdo_ops.reduce_data | No time_bnds are created when the input has none | Add bounds, as CDO does |
@@ -39,7 +39,7 @@ Missing operators are listed in COMPATIBILITY.md.
 
 ## Test results
 - Uploaded code: 49 passed with netCDF4; 3 failed without it (the SciPy writer).
-- This release: 112 passed (Python 3.12, fresh virtual environment with declared dependencies, Linux).
+- This release: 148 passed (Python 3.12, fresh virtual environment with declared dependencies, Linux).
 - Linux installer: `install.sh --cli-only` installed and ran in an empty HOME.
 - Not run: Windows, Conda, Debian, viewer on a real display, the full installer with the viewer, real datasets.
 
@@ -48,9 +48,12 @@ Synthetic 724 MB file (730 x 361 x 720, float32), one run each, shared container
 
 | Command | Uploaded algorithm | This release | CDO 2.4.0 |
 |---|---|---|---|
-| timmean | killed, about 3.9 GB | 3.1 s, 1.06 GB | 0.6 s, 72 MB |
-| fldmean | killed, about 3.9 GB | 3.3 s, 1.05 GB | 0.6 s, 75 MB |
-| monsum | 3.6 s, 418 MB | 2.2 s, 361 MB | 0.4 s, 90 MB |
+| timmean | killed, about 3.9 GB | 4.6 s, 373 MB | 0.6 s, 72 MB |
+| fldmean | killed, about 3.9 GB | 3.5 s, 352 MB | 0.6 s, 75 MB |
+| monsum | 3.6 s, 418 MB | 2.2 s, 319 MB | 0.4 s, 90 MB |
+
+Doubling the file to 1460 steps (1.5 GB) left peak memory unchanged: timmean 373 MB, fldmean 352 MB.
+The file was uncompressed; compressed files were not benchmarked.
 
 ## Not started
 Phases IV (rest) to X of the specification: remaining operators, reprojection and zonal statistics,

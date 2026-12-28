@@ -73,6 +73,11 @@ class Var:
         return self._mem.kind
 
     @property
+    def mem_dtype(self):
+        """numpy dtype of the values in memory, without reading them."""
+        return self._mem
+
+    @property
     def loaded(self):
         return self._data is not None
 

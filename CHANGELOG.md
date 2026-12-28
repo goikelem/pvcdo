@@ -13,4 +13,5 @@
 - setctomiss compares exactly.
 
 ### Fixed
+- Time and space statistics of large files read in slabs instead of running out of memory.
 See docs/AUDIT_2.0.md.
