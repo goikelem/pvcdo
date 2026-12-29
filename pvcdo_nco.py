@@ -7,7 +7,7 @@ from __future__ import annotations
 import numpy as np
 
 import pvcdo_ops as ops
-from pvcdo_io import Data, ToolError, Var, netcdf_flavour, read, write
+from pvcdo_io import Data, ToolError, Var, limit_file_caches, netcdf_flavour, read, write
 
 COMMON = {"-O": "overwrite", "-A": "append", "-h": "nohistory", "-4": "nc4", "-3": "nc3",
           "-o": ("output",), "--output": ("output",)}
@@ -396,6 +396,7 @@ def run(tool, argv, history="") -> int:
     if tool in ("ncks", "ncwa", "ncpdq", "ncap2") and len(files) != 1:
         raise ToolError(f"{tool}: takes one input file")
 
+    limit_file_caches(len(files))
     inputs = [read(f) for f in files]
     if tool not in ("ncrename", "ncatted", "ncap2"):
         inputs = [subset(d, opts) for d in inputs]

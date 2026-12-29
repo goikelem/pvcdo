@@ -255,3 +255,49 @@ def test_result_equal_to_the_fill_value_stays_valid(monkeypatch, tmp_path, strea
     out = values(tmp_path / "o.nc")
     assert (before == 0).any()
     np.testing.assert_array_equal(out, before - 99)
+
+
+def _yearly(tmp_path, count=4, fmt="NETCDF4", kind="f4"):
+    """Consecutive files of 90 days each, with their own time units, each above LAZY_ABOVE."""
+    paths = []
+    for n in range(count):
+        values_ = np.random.default_rng(n).integers(0, 500, (90, 40, 40)).astype(kind)
+        path = tmp_path / f"part{n}.nc"
+        with netCDF4.Dataset(path, "w", format=fmt) as nc:
+            nc.createDimension("time", None)
+            nc.createDimension("lat", 40)
+            nc.createDimension("lon", 40)
+            t = nc.createVariable("time", "f8", ("time",))
+            t.units = f"days since {2001 + n}-01-01"
+            t[:] = np.arange(90)
+            for name, units in (("lat", "degrees_north"), ("lon", "degrees_east")):
+                v = nc.createVariable(name, "f8", (name,))
+                v.units = units
+                v[:] = np.arange(40)
+            v = nc.createVariable("pr", kind, ("time", "lat", "lon"), fill_value=-99)
+            data = np.ma.array(values_)
+            data[::11, 2, :] = np.ma.masked
+            v[:] = data
+        paths.append(str(path))
+    return paths
+
+
+@pytest.mark.parametrize("command", [["mergetime"], ["cat"], ["ncrcat"], ["ncra"], ["timmean", "-mergetime"],
+                                     ["seltimestep,80/200", "-mergetime"], ["fldmean", "-mergetime"]])
+@pytest.mark.parametrize("kind", ["f4", "i4"])
+def test_streamed_joining_matches_in_memory(monkeypatch, tmp_path, command, kind):
+    import pvcdo_ops as ops
+    paths = _yearly(tmp_path, kind=kind)
+    if command[0] == "mergetime":
+        paths = paths[::-1]                                  # it has to sort them
+    run(*command, *paths, tmp_path / "whole.nc")
+    monkeypatch.setattr(ops, "BLOCK", 16000)                 # 10 time steps per slab
+    monkeypatch.setattr(io, "STREAM_ABOVE", 16000)
+    used = []
+    original = ops._Joined.__call__
+    monkeypatch.setattr(ops._Joined, "__call__", lambda self: used.append(self.index.size) or original(self))
+    run(*command, *paths, tmp_path / "streamed.nc")
+    assert used and max(used) <= 10                          # never more than one slab at a time
+    for name in ("pr", "time"):
+        np.testing.assert_allclose(values(tmp_path / "streamed.nc", name), values(tmp_path / "whole.nc", name),
+                                   rtol=1e-6, atol=1e-9)

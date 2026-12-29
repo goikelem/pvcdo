@@ -15,6 +15,8 @@
 - setctomiss compares exactly.
 
 ### Fixed
+- mergetime, cat, ncrcat and ncra over large files no longer load everything into memory.
+- Statistics of large non-float32 variables no longer reload the whole variable after streaming.
 - A result equal to the input's missing-value code is no longer read back as missing.
 - Arithmetic and selections on large files are written in slabs.
 - Time and space statistics of large files read in slabs instead of running out of memory.

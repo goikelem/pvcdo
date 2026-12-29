@@ -285,7 +285,7 @@ def _result(v: Var, values, stat) -> Var:
         out.dtype = np.dtype("float32")
     else:
         out.dtype = out.data.dtype
-        if v.data.dtype.kind in "iub":
+        if v.mem_dtype.kind in "iub":
             out.fill = None
     return out
 
@@ -385,10 +385,16 @@ def concat(datasets, dim, convert_time=True) -> Data:
                         raise ToolError(f"coordinate '{name}' differs between inputs")
             continue
         axis = v.dims.index(dim)
-        pieces = []
         for other in datasets:
             if name not in other.vars or other.vars[name].dims != v.dims:
                 raise ToolError(f"variable '{name}' is missing or laid out differently in one input")
+        if name != time:
+            joined = _joined_var([other.vars[name] for other in datasets], axis)
+            if joined is not None:
+                out.vars[name] = joined
+                continue
+        pieces = []
+        for other in datasets:
             o = other.vars[name]
             values = o.data
             if convert_time and name == time and name != "Times":
@@ -489,6 +495,50 @@ class _Computed:
         shape = list(self.shape)
         shape[axis] = idx.size
         return _Computed(self.func, self.dims, shape, parts)
+
+
+class _Joined:
+    """Loader for Vars placed end to end along one axis, read only where asked. index holds
+    the positions wanted, in output order, counted over the whole joined length."""
+
+    joins = True            # values are passed on unchanged
+
+    def __init__(self, parts, axis, index=None):
+        self.parts, self.axis = parts, axis
+        self.index = np.arange(sum(p.shape[axis] for p in parts)) if index is None else np.asarray(index)
+
+    def __call__(self):
+        ends = np.cumsum([p.shape[self.axis] for p in self.parts])
+        owner = np.searchsorted(ends, self.index, side="right")
+        shape = list(self.parts[0].shape)
+        shape[self.axis] = self.index.size
+        out = np.empty(shape, dtype=np.result_type(*[p.mem_dtype for p in self.parts]))
+        before = (slice(None),) * self.axis
+        for n in np.unique(owner):
+            where = np.flatnonzero(owner == n)
+            local = self.index[where] - (ends[n] - self.parts[n].shape[self.axis])
+            out[before + (where,)] = self.parts[n].take(self.axis, local).data
+        return out
+
+    def take(self, axis, idx):
+        if axis == self.axis:
+            return _Joined(self.parts, self.axis, self.index[idx])
+        return _Joined([p.take(axis, idx) for p in self.parts], self.axis, self.index)
+
+
+def _joined_var(parts, axis):
+    """One Var for parts end to end along axis, without reading them, or None if they are
+    small enough (or of a kind) to be joined directly."""
+    first = parts[0]
+    shapes = {p.shape[:axis] + p.shape[axis + 1:] for p in parts}
+    total = sum(int(np.prod(p.shape)) for p in parts)
+    if total <= BLOCK or len(shapes) != 1 or any(p.kind not in "iuf" for p in parts):
+        return None                             # np.concatenate reports shapes that differ
+    shape = first.shape[:axis] + (sum(p.shape[axis] for p in parts),) + first.shape[axis + 1:]
+    out = Var(first.dims, None, dict(first.attrs), first.dtype, first.fill, loader=_Joined(parts, axis),
+              shape=shape, mem_dtype=np.result_type(*[p.mem_dtype for p in parts]))
+    out.compression = dict(first.compression)
+    return out
 
 
 class _Picked:

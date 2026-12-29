@@ -555,6 +555,22 @@ def _for_classic(data: Data) -> Data:
     return out
 
 
+_default_cache = None
+
+
+def limit_file_caches(files: int) -> None:
+    """HDF5 keeps a cache (64 MB by default) for every variable of every open file, so
+    memory grows with the number of inputs. Call before opening them. Only many-file
+    commands get the small cache: it slows files whose compressed chunks exceed it."""
+    global _default_cache
+    if not importlib.util.find_spec("netCDF4"):
+        return
+    import netCDF4
+    if _default_cache is None:
+        _default_cache = netCDF4.get_chunk_cache()
+    netCDF4.set_chunk_cache(*((4 * 1024 * 1024,) + _default_cache[1:] if files > 4 else _default_cache))
+
+
 def netcdf_flavour(path):
     """Format to write so that the output matches this input file, or None."""
     kind = {"NetCDF": "netcdf3", "NetCDF2": "classic", "NetCDF4": "netcdf4"}
@@ -635,13 +651,24 @@ def write(data: Data, path, overwrite=False, fmt=None) -> None:
 STREAM_ABOVE = 4_000_000        # values: larger variables not yet in memory are written in slabs
 
 
+def _from_integers(v: Var, dtype) -> bool:
+    """Whether v holds only values read unchanged from integers of this type (or missing)."""
+    if v.loaded:
+        a = v.data[~np.isnan(v.data)] if v.kind == "f" else v.data
+        return bool(np.all(a == np.round(a)))
+    if isinstance(v._loader, _Lazy):
+        return v.dtype == v.ondisk == dtype
+    parts = getattr(v._loader, "parts", None)           # files joined end to end
+    return bool(getattr(v._loader, "joins", False)) and all(_from_integers(p, dtype) for p in parts)
+
+
 def _streamable(v: Var) -> bool:
     """Whether v can be written slab by slab: large, not in memory, and with a data type
     on disk that does not depend on the values."""
     if v.loaded or not v.dims or np.prod(v.shape) <= STREAM_ABOVE:
         return False
     if v.kind == "f" and v.dtype.kind in "iu":      # integers with missing values, unmodified
-        return isinstance(v._loader, _Lazy) and v.dtype == v.ondisk and v.fill is not None
+        return v.fill is not None and _from_integers(v, v.dtype)
     return (v.kind == "f" and v.dtype.kind == "f") or (v.kind in "iu" and v.dtype == v.mem_dtype)
 
 

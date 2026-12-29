@@ -30,7 +30,7 @@ correct for all records.
 
 | Severity | Where | Problem | Proposed solution |
 |---|---|---|---|
-| High | pvcdo_io, pvcdo_ops | Statistics, arithmetic, ymonadd/ymonsub and plain selections stream. ncra/nces over several files, mergetime/cat, expr, and GeoTIFF, GRIB and Zarr output still hold whole variables | Stream those too |
+| High | pvcdo_io, pvcdo_ops | Statistics, arithmetic, selections and joining in time (mergetime, cat, ncrcat, ncra) stream. nces, ncecat, merge, expr, SPI, SPEI, trends, and GeoTIFF, GRIB and Zarr output still hold whole variables; so do input files below 100,000 values each | Stream those too |
 | Medium | pvcdo_io.decode_plan | Packed integers are written unpacked as float64 (larger files) | Keep or re-apply packing |
 | Medium | pvcdo_io | Chunk sizes are not preserved | Carry chunking into the encoding |
 | Medium | pvcdo_ops.reduce_data | No time_bnds are created when the input has none | Add bounds, as CDO does |
@@ -41,7 +41,7 @@ Missing operators are listed in COMPATIBILITY.md.
 
 ## Test results
 - Uploaded code: 49 passed with netCDF4; 3 failed without it (the SciPy writer).
-- This release: 189 passed (Python 3.12, fresh virtual environment with declared dependencies, Linux).
+- This release: 203 passed (Python 3.12, fresh virtual environment with declared dependencies, Linux).
 - Linux installer: `install.sh --cli-only` installed and ran in an empty HOME.
 - Not run: Windows, Conda, Debian, viewer on a real display, the full installer with the viewer, real datasets.
 
@@ -65,6 +65,14 @@ Streamed arithmetic on the 724 MB file (values agree with CDO within 1e-4):
 | ymonsub a -ymonmean a | 8.3 s | 422 MB |
 | mulc,86400 | 3.2 s | 357 MB |
 | fldmean -sub a -timmean a | 8.8 s | 374 MB |
+
+Joining ten files (498 MB in all; values agree with CDO within 1e-3):
+
+| Command | Time | Peak memory with HDF5's default cache | With 4 MB cache |
+|---|---|---|---|
+| mergetime | 2.2 s | 769 MB | 258 MB |
+
+Commands with more than four input files use the 4 MB cache.
 
 ## Not started
 Phases IV (rest) to X of the specification: remaining operators, reprojection and zonal statistics,

@@ -15,7 +15,7 @@ import pvcdo_geo as geo
 import pvcdo_info as info
 import pvcdo_ops as ops
 from pvcdo_table import table
-from pvcdo_io import GRIB_SUFFIXES, ToolError, _is_grib, atomic, close_all, dates, find_time, netcdf_flavour, read, write
+from pvcdo_io import GRIB_SUFFIXES, ToolError, _is_grib, atomic, close_all, dates, find_time, limit_file_caches, netcdf_flavour, read, write
 
 OPERATORS: dict = {}          # name -> (function, number of inputs (-1 = any), writes a file, help)
 
@@ -521,6 +521,7 @@ def run(argv, history="") -> int:
         return func(inputs, params)
 
     first = next((a for a in args if not a.startswith("-")), None)
+    limit_file_caches(sum(os.path.isfile(a) for a in args))
     result = evaluate(func, nin, params, args)
     if args:
         raise ToolError(f"unexpected extra arguments: {' '.join(args)}")
