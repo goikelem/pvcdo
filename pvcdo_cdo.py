@@ -135,6 +135,22 @@ for _name in ("add", "sub"):
     operator("ymon" + _name, 2, help=f"{_name} the value of the same calendar month of file 2")(_ymon)
 
 
+@operator("spi", help="spi,SCALE[,FIRSTYEAR,LASTYEAR]  Standardized Precipitation Index of monthly totals")
+def _spi(d, p):
+    from pvcdo_climate import spi
+    values = _numbers(p, kind=int)
+    if len(values) not in (1, 3):
+        raise ToolError("use spi,SCALE or spi,SCALE,FIRSTYEAR,LASTYEAR")
+    return spi(d[0], values[0], tuple(values[1:]) or None)
+
+
+@operator("trend_mk", help="Theil-Sen slope and Mann-Kendall test of annual values")
+def _trend_mk(d, p):
+    from pvcdo_climate import trend
+    _none(p)
+    return trend(d[0])
+
+
 @operator("selname", help="selname,VAR,...")
 def _selname(d, p):
     return ops.select_variables(d[0], p or [""])

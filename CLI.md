@@ -343,6 +343,19 @@ See docs/COMPATIBILITY.md.
 pvcdo ymonsub rain.nc -ymonmean rain.nc anomaly.nc
 ```
 
+## Climate analysis
+
+```bash
+pvcdo spi,3 -monsum chirps_daily.nc spi3.nc          # 3-month SPI, baseline = whole record
+pvcdo spi,12,1991,2020 rain_monthly.nc spi12.nc      # baseline 1991-2020
+pvcdo trend_mk -yearsum rain_monthly.nc trend.nc     # slope per year, p-value, tau, Z, n
+pvcdo trend_mk -yearmean -selmon,7 sst.nc july.nc    # trend of one calendar month
+```
+
+SPI needs consecutive monthly totals with at least 10 baseline years (30 recommended). Remove
+incomplete first and last months or years first: their totals are too low. Calendar months with fewer
+than 4 non-zero totals in the baseline are missing. `trend_mk` does not correct for serial correlation.
+
 ## Differences from CDO
 
 Compare with `pytest tests/test_reference.py` (needs CDO and NCO installed).

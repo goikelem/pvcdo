@@ -41,7 +41,7 @@ Missing operators are listed in COMPATIBILITY.md.
 
 ## Test results
 - Uploaded code: 49 passed with netCDF4; 3 failed without it (the SciPy writer).
-- This release: 163 passed (Python 3.12, fresh virtual environment with declared dependencies, Linux).
+- This release: 179 passed (Python 3.12, fresh virtual environment with declared dependencies, Linux).
 - Linux installer: `install.sh --cli-only` installed and ran in an empty HOME.
 - Not run: Windows, Conda, Debian, viewer on a real display, the full installer with the viewer, real datasets.
 
@@ -68,4 +68,11 @@ Streamed arithmetic on the 724 MB file (values agree with CDO within 1e-4):
 
 ## Not started
 Phases IV (rest) to X of the specification: remaining operators, reprojection and zonal statistics,
-climate and hydrology analysis (SPI, SPEI, trends, EOF), Dask, new GUI features, dependency diagnostics.
+SPEI, seasonal and modified Mann-Kendall, regression, correlation, EOF, Dask, new GUI features,
+dependency diagnostics.
+
+## Climate tools (first part of Phase VII)
+`spi` matched climate_indices 3.4.1 (scales 1, 3, 6, 9, 12; two baselines; 15% zeros) within 1e-6,
+except months that are always dry (missing here, -3.09 there). `trend_mk` matched pymannkendall 1.4.3
+(slope, p, Z, tau, with ties) and SciPy's Theil-Sen slope. Both load the whole input into memory.
+Neither was checked on real station or satellite data.
