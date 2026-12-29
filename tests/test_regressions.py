@@ -187,3 +187,71 @@ def test_commands_give_the_same_result_when_streaming(monkeypatch, tmp_path, ope
     run(operator, tmp_path / "in.nc", tmp_path / "streamed.nc")
     assert calls
     np.testing.assert_allclose(values(tmp_path / "streamed.nc"), values(tmp_path / "whole.nc"), rtol=1e-6)
+
+
+def _large(tmp_path, fmt="NETCDF4", zlib=False, kind="f4"):
+    """A file above LAZY_ABOVE, so that pvcdo leaves it on disk until it is needed."""
+    values_ = np.random.default_rng(3).integers(0, 500, (400, 20, 20)).astype(kind)
+    with netCDF4.Dataset(tmp_path / "big.nc", "w", format=fmt) as nc:
+        nc.createDimension("time", None)
+        nc.createDimension("lat", 20)
+        nc.createDimension("lon", 20)
+        t = nc.createVariable("time", "f8", ("time",))
+        t.units = "days since 2001-01-01"
+        t[:] = np.arange(400)
+        for name, n, units in (("lat", 20, "degrees_north"), ("lon", 20, "degrees_east")):
+            v = nc.createVariable(name, "f8", (name,))
+            v.units = units
+            v[:] = np.arange(n)
+        v = nc.createVariable("pr", kind, ("time", "lat", "lon"), fill_value=-99, **({"zlib": True} if zlib else {}))
+        data = np.ma.array(values_)
+        data[::7, 3, :] = np.ma.masked
+        v[:] = data
+    return str(tmp_path / "big.nc")
+
+
+@pytest.mark.parametrize("command", [["mulc,2"], ["sub", "-timmean"], ["ymonsub", "-ymonmean"], ["add", "SELF"],
+                                     ["seltimestep,5/200"], ["fldmean", "-mulc,2"]])
+@pytest.mark.parametrize("fmt,zlib,kind", [("NETCDF4", True, "f4"), ("NETCDF3_CLASSIC", False, "i4")])
+def test_streamed_output_matches_in_memory(monkeypatch, tmp_path, command, fmt, zlib, kind):
+    import pvcdo_ops as ops
+    source = _large(tmp_path, fmt, zlib, kind)
+    args = [command[0]]
+    if command[0] in ("sub", "ymonsub"):
+        args += [source, command[1], source]
+    elif command[0] == "add":
+        args += [source, source]
+    else:
+        args += command[1:] + [source]
+    run(*args, tmp_path / "whole.nc")
+    monkeypatch.setattr(ops, "BLOCK", 4000)                  # 10 time steps per slab
+    monkeypatch.setattr(io, "STREAM_ABOVE", 4000)
+    used = []
+    original = io._write_slabs
+    monkeypatch.setattr(io, "_write_slabs", lambda *a: used.append(1) or original(*a))
+    run(*args, tmp_path / "streamed.nc")
+    assert used or command[0] == "fldmean"                   # its result is small
+    np.testing.assert_allclose(values(tmp_path / "streamed.nc"), values(tmp_path / "whole.nc"), rtol=1e-6, atol=1e-9)
+    with netCDF4.Dataset(tmp_path / "streamed.nc") as a, netCDF4.Dataset(tmp_path / "whole.nc") as b:
+        assert a.data_model == b.data_model and a["pr"].dtype == b["pr"].dtype
+        assert a["pr"].filters() == b["pr"].filters()
+
+
+def test_streaming_onto_the_input_file(monkeypatch, tmp_path):
+    source = _large(tmp_path)
+    before = values(source)
+    monkeypatch.setattr(io, "STREAM_ABOVE", 4000)
+    run("-O", "mulc,2", source, source)
+    np.testing.assert_array_equal(values(source), before * 2)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_result_equal_to_the_fill_value_stays_valid(monkeypatch, tmp_path, stream):
+    source = _large(tmp_path)                                # _FillValue -99
+    if stream:
+        monkeypatch.setattr(io, "STREAM_ABOVE", 4000)
+    before = values(source)
+    run("subc,99", source, tmp_path / "o.nc")                # 0 - 99 is a real -99
+    out = values(tmp_path / "o.nc")
+    assert (before == 0).any()
+    np.testing.assert_array_equal(out, before - 99)

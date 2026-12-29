@@ -470,6 +470,56 @@ def merge(datasets) -> Data:
 BINARY = {"add": np.add, "sub": np.subtract, "mul": np.multiply, "div": np.divide}
 
 
+class _Computed:
+    """Loader for a result that is worked out when asked for, one slab at a time.
+    parts are Vars; a slab of the result needs the matching slab of every part that has
+    the dimension at full length (a single-step operand is used whole)."""
+
+    def __init__(self, func, dims, shape, parts):
+        self.func, self.dims, self.shape, self.parts = func, dims, tuple(shape), parts
+
+    def __call__(self):
+        return self.func(*self.parts)
+
+    def take(self, axis, idx):
+        dim, idx = self.dims[axis], np.asarray(idx)
+        parts = [p.take(p.dims.index(dim), idx)
+                 if dim in p.dims and p.shape[p.dims.index(dim)] == self.shape[axis] else p
+                 for p in self.parts]
+        shape = list(self.shape)
+        shape[axis] = idx.size
+        return _Computed(self.func, self.dims, shape, parts)
+
+
+class _Picked:
+    """Loader for var.take(axis, idx) that is not built until needed, for index lists that
+    repeat (a 12-month climatology expanded to every time step)."""
+
+    def __init__(self, var, axis, idx):
+        self.var, self.axis, self.idx = var, axis, np.asarray(idx)
+
+    def __call__(self):
+        return np.take(self.var.data, self.idx, axis=self.axis)
+
+    def take(self, axis, idx):
+        if axis == self.axis:
+            return _Picked(self.var, self.axis, self.idx[idx])
+        return _Picked(self.var.take(axis, idx), self.axis, self.idx)
+
+
+def _fieldwise(v: Var, parts, func, stat) -> Var:
+    """_result(v, func(*parts)), put off until needed when the variable is large.
+    func must work element by element and return float64."""
+    if np.prod(v.shape) <= BLOCK:
+        return _result(v, func(*parts), stat)
+    dtype = np.dtype("float32" if v.mem_dtype == np.float32 else "float64")
+    out = Var(v.dims, None, dict(v.attrs), dtype, None if v.mem_dtype.kind in "iub" else v.fill,
+              loader=_Computed(lambda *p: func(*p).astype(dtype, copy=False), v.dims, v.shape, parts),
+              shape=v.shape, mem_dtype=dtype)
+    out.compression = dict(v.compression)
+    return out
+
+
 def binary(a: Data, b: Data, op: str, by_order=False) -> Data:
     """a <op> b for fields with matching names. b may have a single time step.
 
@@ -486,18 +536,24 @@ def binary(a: Data, b: Data, op: str, by_order=False) -> Data:
     out = a.copy()
     for na, nb in pairs:
         va, vb = a.vars[na], b.vars[nb]
-        other = vb.data
-        if va.data.shape != other.shape:
-            other = _align(vb, va)
-            if other is None or not set(vb.dims) <= set(va.dims) or any(
-                    vb.data.shape[i] not in (1, a.sizes[d]) for i, d in enumerate(vb.dims)):
-                raise ToolError(f"shapes of '{na}' and '{nb}' do not match")
-        elif va.dims != vb.dims:
+        same = va.shape == vb.shape
+        if same and va.dims != vb.dims:
             raise ToolError(f"dimensions of '{na}' and '{nb}' do not match")
-        with np.errstate(all="ignore"):
-            res = BINARY[op](va.data.astype("float64"), np.asarray(other, dtype="float64"))
-        res[~np.isfinite(res)] = np.nan
-        out.vars[na] = _result(va, res, op)
+        if not same:
+            common = [d for d in va.dims if d in vb.dims]
+            if not set(vb.dims) <= set(va.dims) or [d for d in vb.dims if d in common] != common or any(
+                    vb.shape[i] not in (1, a.sizes[d]) for i, d in enumerate(vb.dims)):
+                raise ToolError(f"shapes of '{na}' and '{nb}' do not match")
+
+        def apply(x, y):
+            other = y.data if x.shape == y.shape else _align(y, x)
+            with np.errstate(all="ignore"):
+                res = BINARY[op](x.data.astype("float64"), np.asarray(other, dtype="float64"))
+            res[~np.isfinite(res)] = np.nan
+            return res
+
+        # parts are copies, so that reading them leaves no full-size cache in the inputs
+        out.vars[na] = _fieldwise(va, [va.copy() if not va.loaded else va, vb], apply, op)
     return out
 
 
@@ -512,9 +568,18 @@ def by_month(data: Data, climatology: Data, op: str) -> Data:
         raise ToolError(f"the second file has no values for month(s) {', '.join(map(str, absent))}")
     cdim = dates(climatology)[0]
     index = np.array([months.index(t[1]) for t in stamps])
-    matched = isel(climatology, cdim, index)
-    out = binary(isel(data, tdim, slice(None)), _like_time(matched, data, cdim, tdim), op, by_order=True)
-    return out
+    matched = climatology.copy()
+    for name, v in climatology.vars.items():
+        if cdim not in v.dims:
+            continue
+        axis = v.dims.index(cdim)
+        shape = v.shape[:axis] + (index.size,) + v.shape[axis + 1:]
+        if name in field_names(climatology):
+            matched.vars[name] = Var(v.dims, None, dict(v.attrs), v.dtype, v.fill,
+                                     loader=_Picked(v, axis, index), shape=shape, mem_dtype=v.mem_dtype)
+        else:
+            matched.vars[name] = v.take(axis, index)
+    return binary(data, _like_time(matched, data, cdim, tdim), op, by_order=True)
 
 
 def _like_time(other: Data, ref: Data, cdim: str, tdim: str) -> Data:
@@ -534,10 +599,14 @@ def map_fields(data: Data, func) -> Data:
     out = data.copy()
     for name in field_names(data):
         v = data.vars[name]
-        with np.errstate(all="ignore"):
-            res = np.asarray(func(v.data.astype("float64")), dtype="float64")
-        res[~np.isfinite(res)] = np.nan
-        out.vars[name] = _result(v, res, "map")
+
+        def apply(x):
+            with np.errstate(all="ignore"):
+                res = np.array(func(x.data.astype("float64")), dtype="float64")
+            res[~np.isfinite(res)] = np.nan
+            return res
+
+        out.vars[name] = _fieldwise(v, [v.copy() if not v.loaded else v], apply, "map")
     return out
 
 

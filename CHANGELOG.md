@@ -13,5 +13,7 @@
 - setctomiss compares exactly.
 
 ### Fixed
+- A result equal to the input's missing-value code is no longer read back as missing.
+- Arithmetic and selections on large files are written in slabs.
 - Time and space statistics of large files read in slabs instead of running out of memory.
 See docs/AUDIT_2.0.md.

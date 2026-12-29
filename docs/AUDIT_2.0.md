@@ -17,6 +17,8 @@ round. The CLI, I/O, operator, NCO, GeoTIFF, shapefile and viewer code was read 
 | Medium | pvcdo_nco ncwa -w | A missing weight made the whole result missing | Cell is skipped, as NCO |
 | Medium | pvcdo_nco.subset | Repeated -d on one dimension applied one after another | Slabs are combined |
 | Medium | vertstd, vertvar | A 2-D field passed through unchanged, looking like a spread | 0 (or missing for n-1), as CDO |
+| High | pvcdo_io.encode | A real result equal to the input's missing-value code was read back as missing | A safe fill value is used when they collide |
+| High | pvcdo_ops, pvcdo_io | Arithmetic on large files built full-size copies in memory | Computed and written in slabs |
 | Medium | setctomiss | Tolerance removed values near the constant | Exact comparison |
 | Medium | pvcdo_io time handling | `months since`, `years since`, Julian calendar rejected | Supported |
 | Medium | pvcdo_io.write | NetCDF-3 became NetCDF-4; compression was dropped | Flavour and zlib of the first input kept |
@@ -28,7 +30,7 @@ correct for all records.
 
 | Severity | Where | Problem | Proposed solution |
 |---|---|---|---|
-| High | pvcdo_io, pvcdo_ops | Only time and space statistics of a single input stream from disk. Other operators (arithmetic, selection output, ncra over several files, mergetime) still hold whole variables | Stream those too, including writing |
+| High | pvcdo_io, pvcdo_ops | Statistics, arithmetic, ymonadd/ymonsub and plain selections stream. ncra/nces over several files, mergetime/cat, expr, and GeoTIFF, GRIB and Zarr output still hold whole variables | Stream those too |
 | Medium | pvcdo_io.decode_plan | Packed integers are written unpacked as float64 (larger files) | Keep or re-apply packing |
 | Medium | pvcdo_io | Chunk sizes are not preserved | Carry chunking into the encoding |
 | Medium | pvcdo_ops.reduce_data | No time_bnds are created when the input has none | Add bounds, as CDO does |
@@ -39,7 +41,7 @@ Missing operators are listed in COMPATIBILITY.md.
 
 ## Test results
 - Uploaded code: 49 passed with netCDF4; 3 failed without it (the SciPy writer).
-- This release: 148 passed (Python 3.12, fresh virtual environment with declared dependencies, Linux).
+- This release: 163 passed (Python 3.12, fresh virtual environment with declared dependencies, Linux).
 - Linux installer: `install.sh --cli-only` installed and ran in an empty HOME.
 - Not run: Windows, Conda, Debian, viewer on a real display, the full installer with the viewer, real datasets.
 
@@ -54,6 +56,15 @@ Synthetic 724 MB file (730 x 361 x 720, float32), one run each, shared container
 
 Doubling the file to 1460 steps (1.5 GB) left peak memory unchanged: timmean 373 MB, fldmean 352 MB.
 The file was uncompressed; compressed files were not benchmarked.
+
+Streamed arithmetic on the 724 MB file (values agree with CDO within 1e-4):
+
+| Command | Time | Peak memory |
+|---|---|---|
+| sub a -timmean a | 8.5 s | 404 MB |
+| ymonsub a -ymonmean a | 8.3 s | 422 MB |
+| mulc,86400 | 3.2 s | 357 MB |
+| fldmean -sub a -timmean a | 8.8 s | 374 MB |
 
 ## Not started
 Phases IV (rest) to X of the specification: remaining operators, reprojection and zonal statistics,

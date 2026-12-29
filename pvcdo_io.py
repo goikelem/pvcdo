@@ -214,6 +214,13 @@ class _Lazy:
         return _Lazy(self.var.isel({self.var.dims[axis]: idx}), self.plan)
 
 
+SAFE_FILL = 9.969209968386869e36          # netCDF's default float fill value
+
+
+def _collides(valid, fill, dtype) -> bool:
+    return bool(np.any(valid.astype(dtype) == np.asarray(fill).astype(dtype)))
+
+
 def encode(v: Var):
     """Return (array, attrs) ready for writing."""
     data, attrs = v.data, dict(v.attrs)
@@ -227,8 +234,10 @@ def encode(v: Var):
         if target.kind not in "iuf":
             target = data.dtype
         fill = v.fill
+        if fill is not None and target.kind == "f" and nan.any() and _collides(data[~nan], fill, target):
+            fill = SAFE_FILL            # a real result equals the input's missing-value code
         if fill is None and nan.any():
-            fill = 9.969209968386869e36 if target.kind == "f" else np.iinfo(target).min
+            fill = SAFE_FILL if target.kind == "f" else np.iinfo(target).min
         out = data.copy()
         if fill is not None:
             out[nan] = fill
@@ -541,7 +550,7 @@ def _for_classic(data: Data) -> Data:
         new = wider.get(f"{v.dtype.kind}{v.dtype.itemsize}")
         if new:
             v.dtype = np.dtype(new)
-            if v.data.dtype.kind == "u":
+            if v.mem_dtype.kind == "u":
                 v.data = v.data.astype(new)
     return out
 
@@ -604,6 +613,11 @@ def write(data: Data, path, overwrite=False, fmt=None) -> None:
             write_geotiff(data, tmp)
         # without netCDF4 / h5netcdf, xarray falls back to scipy and corrupts record data
         # next to a scalar variable (such as 'crs'); _write_scipy handles that case
+        elif not zarr and importlib.util.find_spec("netCDF4") and any(_streamable(v) for v in data.vars.values()) \
+                and all(v.kind in "iufbS" for v in data.vars.values()):
+            clashes = _write_slabs(data, tmp, fmt, set())
+            if clashes:                 # write again with a missing-value code nothing equals
+                _write_slabs(data, tmp, fmt, clashes)
         elif zarr or (_have_xarray() and _have_backend()):
             _write_xarray(data, tmp, zarr, fmt)
         else:
@@ -616,6 +630,69 @@ def write(data: Data, path, overwrite=False, fmt=None) -> None:
         os.replace(tmp, p)
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+STREAM_ABOVE = 4_000_000        # values: larger variables not yet in memory are written in slabs
+
+
+def _streamable(v: Var) -> bool:
+    """Whether v can be written slab by slab: large, not in memory, and with a data type
+    on disk that does not depend on the values."""
+    if v.loaded or not v.dims or np.prod(v.shape) <= STREAM_ABOVE:
+        return False
+    if v.kind == "f" and v.dtype.kind in "iu":      # integers with missing values, unmodified
+        return isinstance(v._loader, _Lazy) and v.dtype == v.ondisk and v.fill is not None
+    return (v.kind == "f" and v.dtype.kind == "f") or (v.kind in "iu" and v.dtype == v.mem_dtype)
+
+
+def _write_slabs(data: Data, path: Path, fmt, safe: set) -> set:
+    """Write slab by slab. Names in safe get SAFE_FILL. Returns the variables in which a
+    real value equals the fill value, so that the caller can write once more."""
+    import netCDF4
+    model = {"classic": "NETCDF3_64BIT_OFFSET", "netcdf3": "NETCDF3_CLASSIC",
+             "netcdf4_classic": "NETCDF4_CLASSIC"}.get(fmt, "NETCDF4")
+    unlimited = [d for d in data.sizes if d in data.unlimited]
+    if model != "NETCDF4":
+        unlimited = unlimited[:1]
+    with netCDF4.Dataset(str(path), "w", format=model) as nc:
+        nc.set_fill_off()
+        nc.setncatts(data.attrs)
+        for d, n in data.sizes.items():
+            nc.createDimension(d, None if d in unlimited else n)
+        jobs = []                               # define everything first, then write
+        for name, v in data.vars.items():
+            stream = _streamable(v)
+            if stream:
+                arr, attrs, dtype = None, dict(v.attrs), v.dtype
+                if v.kind == "f":
+                    fill = SAFE_FILL if name in safe or v.fill is None else v.fill
+                    attrs["_FillValue"] = np.asarray(fill).astype(dtype)[()]
+            else:
+                arr, attrs = encode(v)
+                dtype = arr.dtype
+            fill = attrs.pop("_FillValue", None)
+            zlib = v.compression if v.compression.get("zlib") and v.dims and model.startswith("NETCDF4") else {}
+            out = nc.createVariable(name, dtype, v.dims, fill_value=fill, **zlib)
+            out.set_auto_maskandscale(False)
+            out.set_auto_chartostring(False)
+            out.setncatts(attrs)
+            jobs.append((v, out, arr, fill, dtype))
+        clashes = set()
+        for v, out, arr, fill, dtype in jobs:
+            if arr is not None:
+                out[...] = arr
+                continue
+            n = v.shape[0]
+            step = max(1, STREAM_ABOVE // max(1, int(np.prod(v.shape[1:]))))
+            for i in range(0, n, step):
+                part = v.take(0, np.arange(i, min(i + step, n))).data
+                if v.kind == "f":
+                    nan = np.isnan(part)
+                    if dtype.kind == "f" and _collides(part[~nan], fill, dtype):
+                        clashes.add(out.name)
+                    part = np.where(nan, fill, part)
+                out[i:i + len(part)] = part.astype(dtype)
+    return clashes
 
 
 def atomic(path, overwrite, produce) -> None:
