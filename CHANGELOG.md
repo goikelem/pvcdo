@@ -2,6 +2,7 @@
 
 ## 2.0.0.dev1
 ### Added
+- `spei,SCALE[,FIRST,LAST]`, `pet_thornthwaite`, `pet_hargreaves`.
 - `spi,SCALE[,FIRST,LAST]` and `trend_mk` (Theil-Sen slope, Mann-Kendall test).
 - Output format follows the file name (.nc, .tif, .grib2, .zarr); GRIB2 writing.
 - Operators: seasmean and the other seas* statistics, selday, ymonadd, ymonsub, showlevel; `--version`.

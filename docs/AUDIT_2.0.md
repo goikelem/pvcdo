@@ -41,7 +41,7 @@ Missing operators are listed in COMPATIBILITY.md.
 
 ## Test results
 - Uploaded code: 49 passed with netCDF4; 3 failed without it (the SciPy writer).
-- This release: 179 passed (Python 3.12, fresh virtual environment with declared dependencies, Linux).
+- This release: 189 passed (Python 3.12, fresh virtual environment with declared dependencies, Linux).
 - Linux installer: `install.sh --cli-only` installed and ran in an empty HOME.
 - Not run: Windows, Conda, Debian, viewer on a real display, the full installer with the viewer, real datasets.
 
@@ -68,7 +68,7 @@ Streamed arithmetic on the 724 MB file (values agree with CDO within 1e-4):
 
 ## Not started
 Phases IV (rest) to X of the specification: remaining operators, reprojection and zonal statistics,
-SPEI, seasonal and modified Mann-Kendall, regression, correlation, EOF, Dask, new GUI features,
+seasonal and modified Mann-Kendall, FAO-56 Penman-Monteith, regression, correlation, EOF, Dask, new GUI features,
 dependency diagnostics.
 
 ## Climate tools (first part of Phase VII)
@@ -76,3 +76,8 @@ dependency diagnostics.
 except months that are always dry (missing here, -3.09 there). `trend_mk` matched pymannkendall 1.4.3
 (slope, p, Z, tau, with ties) and SciPy's Theil-Sen slope. Both load the whole input into memory.
 Neither was checked on real station or satellite data.
+
+`spei` (scales 1, 3, 6, 12; two baselines), `pet_thornthwaite` and `pet_hargreaves` (latitudes -35 to 52)
+matched the R package SPEI 1.9.0, built from the CRAN mirror, on synthetic series. Differences by design:
+PVCdo limits SPEI to +/-3.09. When nearly all baseline values of a calendar month are identical, the
+fit is unstable and the index is not meaningful. The R comparison tests are skipped without R and SPEI.

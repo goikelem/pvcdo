@@ -144,6 +144,29 @@ def _spi(d, p):
     return spi(d[0], values[0], tuple(values[1:]) or None)
 
 
+@operator("spei", nin=2, help="spei,SCALE[,FIRSTYEAR,LASTYEAR]  SPEI from monthly precipitation and PET files")
+def _spei(d, p):
+    from pvcdo_climate import spei
+    values = _numbers(p, kind=int)
+    if len(values) not in (1, 3):
+        raise ToolError("use spei,SCALE or spei,SCALE,FIRSTYEAR,LASTYEAR")
+    return spei(d[0], d[1], values[0], tuple(values[1:]) or None)
+
+
+@operator("pet_thornthwaite", help="monthly PET from monthly mean temperature")
+def _pet_th(d, p):
+    from pvcdo_climate import thornthwaite
+    _none(p)
+    return thornthwaite(d[0])
+
+
+@operator("pet_hargreaves", nin=2, help="monthly PET from monthly Tmin and Tmax files")
+def _pet_hg(d, p):
+    from pvcdo_climate import hargreaves
+    _none(p)
+    return hargreaves(d[0], d[1])
+
+
 @operator("trend_mk", help="Theil-Sen slope and Mann-Kendall test of annual values")
 def _trend_mk(d, p):
     from pvcdo_climate import trend

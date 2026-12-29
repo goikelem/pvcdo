@@ -356,6 +356,18 @@ SPI needs consecutive monthly totals with at least 10 baseline years (30 recomme
 incomplete first and last months or years first: their totals are too low. Calendar months with fewer
 than 4 non-zero totals in the baseline are missing. `trend_mk` does not correct for serial correlation.
 
+### SPEI and potential evapotranspiration
+
+```bash
+pvcdo spei,3,1991,2020 terraclimate_ppt.nc terraclimate_pet.nc spei3.nc
+pvcdo pet_hargreaves tmin_monthly.nc tmax_monthly.nc pet.nc
+pvcdo pet_thornthwaite tmean_monthly.nc pet.nc
+```
+
+Inputs are consecutive monthly values, each file with one variable over time, both on the same grid
+and months. Precipitation and PET are mm per month (PET positive). Temperatures are monthly means
+in degrees Celsius, or Kelvin with units `K`. The PET methods need a latitude coordinate.
+
 ## Differences from CDO
 
 Compare with `pytest tests/test_reference.py` (needs CDO and NCO installed).
