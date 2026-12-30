@@ -2,6 +2,7 @@
 
 ## 2.0.0.dev1
 ### Added
+- `timcor`, `timcovar`, `selindexbox` / `sellonlatidxbox`.
 - `spei,SCALE[,FIRST,LAST]`, `pet_thornthwaite`, `pet_hargreaves`.
 - `spi,SCALE[,FIRST,LAST]` and `trend_mk` (Theil-Sen slope, Mann-Kendall test).
 - Output format follows the file name (.nc, .tif, .grib2, .zarr); GRIB2 writing.
@@ -15,6 +16,7 @@
 - setctomiss compares exactly.
 
 ### Fixed
+- Area means and conservative remapping use CF cell bounds when the file has them.
 - Arithmetic no longer crashes on files with scalar variables, and CDO-style operators no longer change them.
 - mergetime, cat, ncrcat and ncra over large files no longer load everything into memory.
 - Statistics of large non-float32 variables no longer reload the whole variable after streaming.

@@ -135,6 +135,20 @@ for _name in ("add", "sub"):
     operator("ymon" + _name, 2, help=f"{_name} the value of the same calendar month of file 2")(_ymon)
 
 
+for _name, _correlate in (("timcor", True), ("timcovar", False)):
+    def _relate(d, p, c=_correlate):
+        _none(p)
+        return ops.time_relation(d[0], d[1], c)
+    operator(_name, 2, help=f"{'correlation' if _correlate else 'covariance'} over time of two files")(_relate)
+
+
+@operator("sellonlatidxbox", help="same as selindexbox")
+@operator("selindexbox", help="selindexbox,x1,x2,y1,y2  (1-based indices)")
+def _idxbox(d, p):
+    values = _numbers(p, 4, kind=int)
+    return ops.index_box(d[0], *values)
+
+
 @operator("spi", help="spi,SCALE[,FIRSTYEAR,LASTYEAR]  Standardized Precipitation Index of monthly totals")
 def _spi(d, p):
     from pvcdo_climate import spi

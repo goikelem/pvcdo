@@ -353,13 +353,20 @@ def _align(w: Var, v: Var):
 
 
 def area_weights(data: Data):
-    """Latitude-band weights for a regular lon/lat grid, else None (equal weights)."""
+    """Latitude-band weights for a regular lon/lat grid, else None (equal weights).
+    CF latitude bounds are used when the file has them, else midpoints between centres."""
     lon, lat = lonlat(data)
     if not lat or data.vars[lat].ndim != 1:
         return None
     y = data.vars[lat].data.astype(float)
     if y.size == 1:
         return None
+    bounds = data.vars.get(str(data.vars[lat].attrs.get("bounds", "")))
+    if bounds is not None and bounds.shape == (y.size, 2):
+        edges = np.deg2rad(np.clip(bounds.data.astype(float), -90, 90))
+        w = np.abs(np.sin(edges[:, 1]) - np.sin(edges[:, 0]))
+        if np.isfinite(w).all() and w.sum() > 0:
+            return Var(data.vars[lat].dims, w)
     mid = (y[1:] + y[:-1]) / 2
     edges = np.concatenate([[y[0] - (mid[0] - y[0])], mid, [y[-1] + (y[-1] - mid[-1])]])
     w = np.abs(np.diff(np.sin(np.deg2rad(np.clip(edges, -90, 90)))))
@@ -653,6 +660,56 @@ def _like_time(other: Data, ref: Data, cdim: str, tdim: str) -> Data:
     return out
 
 
+def time_relation(a: Data, b: Data, correlate: bool) -> Data:
+    """timcor / timcovar: per grid cell, over the time steps where both inputs have a value.
+    The covariance divides by n, as CDO does."""
+    tdim, stamps = dates(a)
+    other = dates(b)[0]
+    fa, fb = gridded_names(a), gridded_names(b)
+    fa = [n for n in fa if tdim in a.vars[n].dims]
+    fb = [n for n in fb if other in b.vars[n].dims]
+    if not fa or len(fa) != len(fb):
+        raise ToolError("the two inputs need the same number of variables over time")
+    check_grid(a, b)
+    out = isel(a, tdim, slice(-1, None))
+    for name, partner in zip(fa, fb):
+        v, w = a.vars[name], b.vars[partner]
+        axis = v.dims.index(tdim)
+        x = np.asarray(v.data, dtype="float64")
+        y = np.asarray(w.data, dtype="float64")
+        if x.shape != y.shape:
+            raise ToolError(f"'{name}' and '{partner}' differ in shape or number of time steps")
+        valid = ~(np.isnan(x) | np.isnan(y))
+        n = valid.sum(axis, keepdims=True)
+        with np.errstate(all="ignore"):
+            dx = np.where(valid, x - np.where(valid, x, 0).sum(axis, keepdims=True) / n, 0)
+            dy = np.where(valid, y - np.where(valid, y, 0).sum(axis, keepdims=True) / n, 0)
+            res = (dx * dy).sum(axis, keepdims=True) / n
+            if correlate:
+                res = res * n / np.sqrt((dx ** 2).sum(axis, keepdims=True) * (dy ** 2).sum(axis, keepdims=True))
+                res = np.clip(res, -1, 1)               # NaN where a series is constant
+                res[n < 2] = np.nan
+        attrs = dict(v.attrs)
+        if correlate:
+            attrs["units"] = "1"
+        else:
+            units = [str(t.attrs.get("units", "")) for t in (v, w)]
+            attrs["units"] = " ".join(u for u in units if u)
+        out.vars[name] = Var(v.dims, res.astype("float32"), attrs, fill=-9999.0)
+    return out
+
+
+def index_box(data: Data, x1, x2, y1, y2) -> Data:
+    """sellonlatidxbox: 1-based, inclusive indices; x1 > x2 wraps around in longitude."""
+    ydim, xdim = horizontal_dims(data)
+    nx, ny = data.sizes[xdim], data.sizes[ydim]
+    if not (1 <= x1 <= nx and 1 <= x2 <= nx and 1 <= y1 <= ny and 1 <= y2 <= ny):
+        raise ToolError(f"indices must be within 1..{nx} (x) and 1..{ny} (y)")
+    xi = np.arange(x1 - 1, x2) if x1 <= x2 else np.r_[x1 - 1:nx, 0:x2]
+    lo, hi = sorted((y1, y2))
+    return isel(isel(data, ydim, np.arange(lo - 1, hi)), xdim, xi)
+
+
 def map_fields(data: Data, func, scalars=False) -> Data:
     out = data.copy()
     for name in (field_names if scalars else gridded_names)(data):
@@ -738,6 +795,16 @@ def target_grid(spec: str):
     return lon, lat
 
 
+def _bounds(data: Data, coordinate: str):
+    """The CF cell bounds (n, 2) of a 1-D coordinate, or None."""
+    v = data.vars[coordinate]
+    bounds = data.vars.get(str(v.attrs.get("bounds", "")))
+    if bounds is None or bounds.shape != (v.shape[0], 2):
+        return None
+    values = bounds.data.astype(float)
+    return values if np.isfinite(values).all() else None
+
+
 def _edges(centres, latitude=False):
     """Cell boundaries halfway between the centres of an increasing axis."""
     if centres.size < 2:
@@ -747,17 +814,28 @@ def _edges(centres, latitude=False):
     return np.clip(edges, -90, 90) if latitude else edges
 
 
-def _overlaps(src, dst, latitude):
+def _overlaps(src, dst, latitude, bounds=None):
     """(target, source) matrix: length shared by each pair of cells, in longitude degrees
     or in sine of latitude, so that the product of the two is proportional to area."""
-    so, do = np.argsort(src), np.argsort(dst)
-    s, d = _edges(src[so], latitude), _edges(dst[do], latitude)
+    do = np.argsort(dst)
+    d = _edges(dst[do], latitude)
+    if bounds is None:                              # source cells: from the centres
+        so = np.argsort(src)
+        s = _edges(src[so], latitude)
+        low, high = s[:-1], s[1:]
+    else:                                           # source cells: as the file states them
+        so = np.arange(src.size)
+        first = bounds[:, 0]
+        second = bounds[:, 1]
+        if not latitude:                            # a cell crossing 0/360, e.g. 355 to 5
+            second = first + (second - first + 180) % 360 - 180
+        low, high = np.minimum(first, second), np.maximum(first, second)
     if latitude:
-        s, d = np.sin(np.deg2rad(s)), np.sin(np.deg2rad(d))
+        d, low, high = (np.sin(np.deg2rad(np.clip(x, -90, 90))) for x in (d, low, high))
     w = 0
     for shift in ((0,) if latitude else (-720, -360, 0, 360, 720)):
-        w = w + np.clip(np.minimum(d[1:, None], s[None, 1:] + shift)
-                        - np.maximum(d[:-1, None], s[None, :-1] + shift), 0, None)
+        w = w + np.clip(np.minimum(d[1:, None], high[None] + shift)
+                        - np.maximum(d[:-1, None], low[None] + shift), 0, None)
     out = np.zeros_like(w)
     out[np.ix_(do, so)] = w
     out[out < 1e-12] = 0
@@ -767,8 +845,8 @@ def _overlaps(src, dst, latitude):
 def _conservative(data: Data, new_lon, new_lat, lon_name, lat_name) -> Data:
     """First-order conservative remapping: area-weighted mean of the valid source cells."""
     ydim, xdim = horizontal_dims(data)
-    wx = _overlaps(data.vars[lon_name].data.astype(float), new_lon, False)
-    wy = _overlaps(data.vars[lat_name].data.astype(float), new_lat, True)
+    wx = _overlaps(data.vars[lon_name].data.astype(float), new_lon, False, _bounds(data, lon_name))
+    wy = _overlaps(data.vars[lat_name].data.astype(float), new_lat, True, _bounds(data, lat_name))
     ux, uy = np.where(wx.any(0))[0], np.where(wy.any(0))[0]
     if ux.size and uy.size:                       # read only the part of the source that is used
         data = isel(isel(data, ydim, uy), xdim, ux)

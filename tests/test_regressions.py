@@ -315,3 +315,47 @@ def test_scalar_variables_in_arithmetic(tmp_path, command, crs, pr):
     run(*[str(tmp_path / "in.nc") if a == "IN" else a for a in command], tmp_path / "o.nc")
     assert values(tmp_path / "o.nc", "crs") == crs
     np.testing.assert_allclose(values(tmp_path / "o.nc"), VALUES * pr, rtol=1e-6)
+
+
+def _bounded(tmp_path):
+    lat = np.array([-10.0, 0, 5, 20, 50])
+    edges = np.array([-12.0, -2, 1, 12, 30, 70])              # not the midpoints
+    values_ = RNG.random((3, 5, 4)).astype("float32")
+    data = io.Data({
+        "time": io.Var(("time",), np.arange(3.0), {"units": "days since 2001-01-01"}),
+        "lat": io.Var(("lat",), lat, {"units": "degrees_north", "bounds": "lat_bnds"}),
+        "lat_bnds": io.Var(("lat", "nv"), np.c_[edges[:-1], edges[1:]]),
+        "lon": io.Var(("lon",), np.arange(30.0, 34), {"units": "degrees_east"}),
+        "pr": io.Var(("time", "lat", "lon"), values_, {"units": "mm"}),
+    }, unlimited=["time"])
+    io.write(data, tmp_path / "in.nc")
+    return values_, np.diff(np.sin(np.deg2rad(edges))), str(tmp_path / "in.nc")
+
+
+def test_area_mean_uses_latitude_bounds(tmp_path):
+    values_, weight, source = _bounded(tmp_path)
+    run("fldmean", source, tmp_path / "o.nc")
+    expected = (values_.mean(2) * weight).sum(1) / weight.sum()
+    np.testing.assert_allclose(values(tmp_path / "o.nc").squeeze(), expected, rtol=1e-6)
+
+
+@pytest.mark.parametrize("operator", ["timcor", "timcovar"])
+def test_time_relation(tmp_path, operator):
+    other = VALUES[::-1] * 0.5 + RNG.normal(size=VALUES.shape).astype("float32")
+    other[2, 1, 1] = np.nan
+    io.write(_data(), tmp_path / "a.nc")
+    io.write(_data(other), tmp_path / "b.nc")
+    run(operator, tmp_path / "a.nc", tmp_path / "b.nc", tmp_path / "o.nc")
+    out = values(tmp_path / "o.nc")[0]
+    for cell in [(1, 1), (2, 3)]:
+        x, y = VALUES[(slice(None), *cell)], other[(slice(None), *cell)]
+        ok = ~np.isnan(x + y)
+        expected = np.corrcoef(x[ok], y[ok])[0, 1] if operator == "timcor" else np.cov(x[ok], y[ok], bias=True)[0, 1]
+        assert out[cell] == pytest.approx(expected, rel=1e-5)
+    assert np.isnan(out[0, 0])                                  # never valid
+
+
+@pytest.mark.parametrize("box,columns", [("2,3,1,2", [1, 2]), ("4,2,1,2", [3, 0, 1])])
+def test_index_box(tmp_path, source, box, columns):
+    run(f"selindexbox,{box}", source, tmp_path / "o.nc")
+    np.testing.assert_array_equal(values(tmp_path / "o.nc"), VALUES[:, :2][:, :, columns])

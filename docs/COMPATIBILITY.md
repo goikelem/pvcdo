@@ -164,10 +164,13 @@ other grid types and most parameter combinations were not compared.
 | zonsum | Matched |  |
 | zonvar | Matched |  |
 | zonvar1 | Matched |  |
+| selindexbox | Matched | `sellonlatidxbox` is accepted as the same operator. |
+| timcor | Matched | With one valid pair CDO gives -1; pvcdo gives missing. |
+| timcovar | Matched | |
 
 `spi` and `trend_mk` are PVCdo operators with no CDO counterpart; see AUDIT_2.0.md.
 
-Requested but not implemented: setgrid, setgridtype, remapdis, genbil, gennn, gengrid, ymonpctl, timcovar, timcor, griddes, sellonlatidxbox, selgrid, ninfo, showvar, log. (`ln` covers the natural logarithm.)
+Requested but not implemented: setgrid, setgridtype, remapdis, genbil, gennn, gengrid, ymonpctl, griddes, selgrid, ninfo, showvar, log. (`ln` covers the natural logarithm.)
 
 ## NCO-style tools
 

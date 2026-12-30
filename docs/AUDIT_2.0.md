@@ -20,6 +20,7 @@ round. The CLI, I/O, operator, NCO, GeoTIFF, shapefile and viewer code was read 
 | High | pvcdo_io.encode | A real result equal to the input's missing-value code was read back as missing | A safe fill value is used when they collide |
 | High | pvcdo_ops, pvcdo_io | Arithmetic on large files built full-size copies in memory | Computed and written in slabs |
 | High | pvcdo_ops.binary, map_fields | With a scalar variable such as `crs`, `sub` and similar crashed and `mulc` changed the scalar (present in the uploaded code) | CDO-style operators leave scalars unchanged; NCO tools operate on them, as NCO does |
+| High | pvcdo_ops.area_weights, _conservative | CF cell bounds ignored: area means differed from CDO by up to 24% on a test grid with uneven bounds | Bounds used when present |
 | Medium | setctomiss | Tolerance removed values near the constant | Exact comparison |
 | Medium | pvcdo_io time handling | `months since`, `years since`, Julian calendar rejected | Supported |
 | Medium | pvcdo_io.write | NetCDF-3 became NetCDF-4; compression was dropped | Flavour and zlib of the first input kept |
@@ -35,14 +36,14 @@ correct for all records.
 | Medium | pvcdo_io.decode_plan | Packed integers are written unpacked as float64 (larger files) | Keep or re-apply packing |
 | Medium | pvcdo_io | Chunk sizes are not preserved | Carry chunking into the encoding |
 | Medium | pvcdo_ops.reduce_data | No time_bnds are created when the input has none | Add bounds, as CDO does |
-| Medium | pvcdo_ops.area_weights | Weights come from cell centres; CF lat bounds are not used | Use bounds when present |
+| Low | pvcdo_ops.area_weights | Longitude bounds are not used for area means (matters only for uneven longitude spacing) | Two-dimensional weights |
 | Low | period statistics | Date is the last step; CDO's default is the middle | Documented; `--timestat_date` option |
 
 Missing operators are listed in COMPATIBILITY.md.
 
 ## Test results
 - Uploaded code: 49 passed with netCDF4; 3 failed without it (the SciPy writer).
-- This release: 208 passed (Python 3.12, fresh virtual environment with declared dependencies, Linux).
+- This release: 213 passed (Python 3.12, fresh virtual environment with declared dependencies, Linux).
 - Without netCDF4/h5netcdf: 86 passed; 4 test groups that need netCDF4 are skipped. mergetime, monsum, ncra,
   mulc, anomaly subtraction and copy on NetCDF-3 files with a scalar matched NumPy.
 - The SPI and trend comparisons need `pip install climate-indices pymannkendall`; otherwise they are skipped.
