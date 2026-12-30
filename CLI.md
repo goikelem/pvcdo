@@ -389,3 +389,10 @@ Compare with `pytest tests/test_reference.py` (needs CDO and NCO installed).
 - `ymon*` output runs January to December. With less than a year of data CDO may start at another month.
 - `remapnn` leaves points outside the source grid missing; CDO fills them from the nearest cell.
   A target point exactly halfway between two cells may take a different one.
+
+## Checking your own data against CDO
+
+```bash
+python tools/compare_with_cdo.py your_file.nc
+python tools/compare_with_cdo.py global_file.nc --box 33,48,3,15
+```

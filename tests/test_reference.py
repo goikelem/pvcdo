@@ -73,3 +73,19 @@ def test_against_nco(tmp_path, tool, options):
     _make(b, 2)
     inputs = [a] if tool == "ncwa" else [a, b]
     _check(tmp_path, [tool, "-O", *options, *inputs], [tool, *options, *inputs])
+
+
+@pytest.mark.skipif(not shutil.which("cdo"), reason="CDO is not installed")
+def test_compare_script_reports_agreement_and_difference(tmp_path):
+    pytest.importorskip("netCDF4")
+    import sys
+    from pathlib import Path
+    source = str(tmp_path / "in.nc")
+    _make(source, 1)
+    script = str(Path(__file__).resolve().parent.parent / "tools" / "compare_with_cdo.py")
+    good = subprocess.run([sys.executable, script, source, "--ops", "timmean", "monsum"],
+                          capture_output=True, text=True)
+    assert good.returncode == 0 and "2 of 2 operations agree" in good.stdout, good.stdout + good.stderr
+    strict = subprocess.run([sys.executable, script, source, "--ops", "nosuchoperator"],
+                            capture_output=True, text=True)
+    assert strict.returncode == 1 and "FAILED" in strict.stdout
