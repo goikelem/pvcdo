@@ -2,6 +2,7 @@
 
 ## 2.0.0.dev1
 ### Added
+- `remapdis`, `setgrid`, `griddes`, `showvar`, `log`; remap targets may be CDO grid files or NetCDF files.
 - `timcor`, `timcovar`, `selindexbox` / `sellonlatidxbox`.
 - `spei,SCALE[,FIRST,LAST]`, `pet_thornthwaite`, `pet_hargreaves`.
 - `spi,SCALE[,FIRST,LAST]` and `trend_mk` (Theil-Sen slope, Mann-Kendall test).

@@ -43,7 +43,7 @@ Missing operators are listed in COMPATIBILITY.md.
 
 ## Test results
 - Uploaded code: 49 passed with netCDF4; 3 failed without it (the SciPy writer).
-- This release: 213 passed (Python 3.12, fresh virtual environment with declared dependencies, Linux).
+- This release: 216 passed (Python 3.12, fresh virtual environment with declared dependencies, Linux).
 - Without netCDF4/h5netcdf: 86 passed; 4 test groups that need netCDF4 are skipped. mergetime, monsum, ncra,
   mulc, anomaly subtraction and copy on NetCDF-3 files with a scalar matched NumPy.
 - The SPI and trend comparisons need `pip install climate-indices pymannkendall`; otherwise they are skipped.

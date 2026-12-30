@@ -72,6 +72,7 @@ def _outputtab(d, p):
     print(table(d[0], p or ["date", "time", "lon", "lat", "level", "value"]))
 
 
+@operator("showvar", out=False, help="same as showname")
 @operator("showname", out=False, help="list variable names")
 def _showname(d, p):
     _none(p)
@@ -297,7 +298,7 @@ for _name in ops.BINARY:
         lambda d, p, n=_name: ops.map_fields(d[0], lambda a, c=_numbers(p, 1)[0]: ops.BINARY[n](a, c)))
 
 for _name, _func in {"abs": np.abs, "sqr": np.square, "sqrt": np.sqrt, "exp": np.exp,
-                     "ln": np.log, "log10": np.log10}.items():
+                     "ln": np.log, "log": np.log, "log10": np.log10}.items():     # log = ln
     operator(_name, help=f"{_name} of every value")(
         lambda d, p, f=_func: (_none(p), ops.map_fields(d[0], f))[1])
 
@@ -415,6 +416,24 @@ _register_stats()
 
 
 # -- interpolation -----------------------------------------------------------
+@operator("remapdis", help="remapdis,GRID[,N]: inverse-distance mean of the N (4) nearest points")
+def _remapdis(d, p):
+    if not 1 <= len(p) <= 2:
+        raise ToolError("use remapdis,GRID or remapdis,GRID,N")
+    return ops.remap_distance(d[0], p[0], _numbers(p[1:], 1, kind=int)[0] if len(p) > 1 else 4)
+
+
+@operator("setgrid", help="setgrid,GRID: replace the longitude/latitude values")
+def _setgrid(d, p):
+    return ops.set_grid(d[0], ",".join(p))
+
+
+@operator("griddes", out=False, help="print the grid description")
+def _griddes(d, p):
+    _none(p)
+    print(ops.describe_grid(d[0]))
+
+
 @operator("remapbil", help="remapbil,GRID: bilinear (GRID = rNXxNY or lon0:lon1:d/lat0:lat1:d)")
 def _bil(d, p):
     return ops.remap(d[0], ",".join(p), "bil")

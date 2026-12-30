@@ -359,3 +359,38 @@ def test_time_relation(tmp_path, operator):
 def test_index_box(tmp_path, source, box, columns):
     run(f"selindexbox,{box}", source, tmp_path / "o.nc")
     np.testing.assert_array_equal(values(tmp_path / "o.nc"), VALUES[:, :2][:, :, columns])
+
+
+GRID = "gridtype = lonlat\nxsize = 3\nysize = 2\nxvals = 30.4 31.2\n 32.7\nyvals = 2 17\n"
+
+
+def test_remapdis_with_a_grid_file(tmp_path, source):
+    (tmp_path / "g.txt").write_text(GRID)
+    run(f"remapdis,{tmp_path / 'g.txt'}", source, tmp_path / "o.nc")
+
+    def xyz(lon, lat):
+        lon, lat = np.radians(lon), np.radians(lat)
+        return np.stack([np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon), np.sin(lat)], -1)
+
+    lon, lat = np.meshgrid([30.0, 31, 32, 33], [0.0, 10, 20])
+    d = np.linalg.norm(xyz(lon, lat).reshape(-1, 3) - xyz(31.2, 2.0), axis=1)
+    near = np.argsort(d)[:4]
+    field = VALUES[1].ravel()[near]
+    ok = ~np.isnan(field)
+    expected = (field[ok] / d[near][ok]).sum() / (1 / d[near][ok]).sum()
+    assert values(tmp_path / "o.nc")[1, 0, 1] == pytest.approx(expected, rel=1e-5)
+
+
+def test_griddes_output_is_accepted_as_a_target(tmp_path, source, capsys):
+    run("griddes", source)
+    (tmp_path / "g.txt").write_text(capsys.readouterr().out)
+    run(f"remapbil,{tmp_path / 'g.txt'}", source, tmp_path / "o.nc")
+    np.testing.assert_allclose(values(tmp_path / "o.nc"), VALUES, rtol=1e-6)    # same grid: same data
+
+
+def test_setgrid(tmp_path, source):
+    (tmp_path / "g.txt").write_text("gridtype=lonlat\nxsize=4\nysize=3\nxfirst=100\nxinc=1\nyfirst=50\nyinc=2\n")
+    run(f"setgrid,{tmp_path / 'g.txt'}", source, tmp_path / "o.nc")
+    np.testing.assert_array_equal(values(tmp_path / "o.nc", "lon"), [100, 101, 102, 103])
+    np.testing.assert_array_equal(values(tmp_path / "o.nc", "lat"), [50, 52, 54])
+    np.testing.assert_allclose(values(tmp_path / "o.nc"), VALUES)

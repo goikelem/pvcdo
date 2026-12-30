@@ -6,9 +6,10 @@ import re
 import warnings
 
 import numpy as np
+from pathlib import Path
 
 import pvcdo_geo as geo
-from pvcdo_io import (Data, ToolError, Var, date_to_seconds, dates, find_time, parse_units)
+from pvcdo_io import (Data, ToolError, Var, date_to_seconds, dates, find_time, parse_units, read)
 
 LON_NAMES = ("lon", "longitude", "xlong", "nav_lon", "xlong_m")
 LAT_NAMES = ("lat", "latitude", "xlat", "nav_lat", "xlat_m")
@@ -772,8 +773,136 @@ def mask_region(data: Data, shapefile) -> Data:
 
 
 # ------------------------------------------------------------------- regrid --
+def grid_from_file(path):
+    """(lon, lat) from a CDO grid description (lonlat or gaussian) or from a data file."""
+    with open(path, "rb") as fh:
+        head = fh.read(4096)
+    if b"\0" in head or head[:3] == b"CDF" or head[1:4] == b"HDF":
+        data = read(path)
+        lon_name, lat_name = lonlat(data)
+        if not lon_name or not lat_name or data.vars[lon_name].ndim != 1 or data.vars[lat_name].ndim != 1:
+            raise ToolError(f"{path}: no one-dimensional longitude/latitude grid")
+        return data.vars[lon_name].data.astype(float), data.vars[lat_name].data.astype(float)
+    keys, key = {}, None
+    for line in Path(path).read_text().splitlines():
+        line = line.split("#")[0].strip()
+        if "=" in line:
+            key, value = (part.strip() for part in line.split("=", 1))
+            keys[key] = value
+        elif line and key:                              # xvals / yvals run over several lines
+            keys[key] += " " + line
+    kind = keys.get("gridtype")
+    if kind not in ("lonlat", "latlon", "gaussian"):
+        raise ToolError(f"{path}: only lonlat and gaussian grid descriptions are supported, not '{kind}'")
+    axes = []
+    for axis in "xy":
+        try:
+            if axis + "vals" in keys:
+                values = np.array(keys[axis + "vals"].split(), dtype=float)
+            else:
+                values = float(keys[axis + "first"]) + np.arange(int(keys[axis + "size"])) * float(keys[axis + "inc"])
+        except (KeyError, ValueError) as exc:
+            raise ToolError(f"{path}: needs {axis}vals, or {axis}size, {axis}first and {axis}inc") from exc
+        if not values.size or values.size != int(keys.get(axis + "size", values.size)):
+            raise ToolError(f"{path}: {axis}size does not match the number of values")
+        axes.append(values)
+    return axes[0], axes[1]
+
+
+def describe_grid(data: Data) -> str:
+    """The horizontal grid as a CDO grid description."""
+    lon_name, lat_name = lonlat(data)
+    if not lon_name or not lat_name or data.vars[lon_name].ndim != 1 or data.vars[lat_name].ndim != 1:
+        raise ToolError("griddes: only one-dimensional longitude/latitude grids are supported")
+    x, y = (data.vars[n].data.astype(float) for n in (lon_name, lat_name))
+    lines = ["#", "# gridID 1", "#", "gridtype  = lonlat", f"gridsize  = {x.size * y.size}",
+             f"xsize     = {x.size}", f"ysize     = {y.size}", f"xname     = {lon_name}",
+             'xunits    = "degrees_east"', f"yname     = {lat_name}", 'yunits    = "degrees_north"']
+    for axis, values in (("x", x), ("y", y)):
+        step = np.diff(values)
+        if values.size > 1 and np.allclose(step, step[0], rtol=0, atol=abs(step[0]) * 1e-5):
+            lines += [f"{axis}first    = {values[0]:.10g}",
+                      f"{axis}inc      = {(values[-1] - values[0]) / step.size:.10g}"]
+        else:
+            lines.append(f"{axis}vals     = " + " ".join(f"{v:.10g}" for v in values))
+    return "\n".join(lines)
+
+
+def set_grid(data: Data, spec: str) -> Data:
+    """setgrid: replace the longitude and latitude values; the data stay as they are."""
+    lon_name, lat_name = lonlat(data)
+    if not lon_name or not lat_name or data.vars[lon_name].ndim != 1 or data.vars[lat_name].ndim != 1:
+        raise ToolError("setgrid: needs one-dimensional longitude/latitude coordinates")
+    out = data.copy()
+    for name, values in zip((lon_name, lat_name), target_grid(spec)):
+        v = out.vars[name]
+        if values.size != v.shape[0]:
+            raise ToolError(f"setgrid: the new grid has {values.size} values for '{name}', the data {v.shape[0]}")
+        out.vars.pop(str(v.attrs.get("bounds", "")), None)          # they belonged to the old grid
+        out.vars[name] = Var(v.dims, np.asarray(values, dtype=float),
+                             {k: a for k, a in v.attrs.items() if k != "bounds"})
+    return out
+
+
+def remap_distance(data: Data, spec: str, neighbours: int = 4) -> Data:
+    """remapdis: inverse-distance mean of the nearest source points (straight-line distance
+    through the sphere, as CDO).
+    Missing neighbours are left out. Points outside the source grid become missing."""
+    from scipy.spatial import cKDTree
+    lon_name, lat_name = lonlat(data)
+    if not lon_name or not lat_name or data.vars[lon_name].ndim != 1 or data.vars[lat_name].ndim != 1:
+        raise ToolError("remapdis needs a regular 1-D lon/lat source grid")
+    ydim, xdim = horizontal_dims(data)
+    new_lon, new_lat = target_grid(spec)
+    src_x, src_y = (data.vars[n].data.astype(float) for n in (lon_name, lat_name))
+    if not 1 <= neighbours <= src_x.size * src_y.size:
+        raise ToolError("remapdis: the number of neighbours must be between 1 and the grid size")
+
+    def sphere(lon, lat):
+        lon, lat = (np.deg2rad(a).ravel() for a in np.meshgrid(lon, lat))
+        return np.column_stack([np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon), np.sin(lat)])
+
+    chord, index = cKDTree(sphere(src_x, src_y)).query(sphere(new_lon, new_lat), k=neighbours)
+    chord, index = chord.reshape(-1, neighbours), index.reshape(-1, neighbours)
+    weight = np.where(chord < 1e-9, 0, 1 / np.maximum(chord, 1e-9))
+    on_point = chord[:, 0] < 1e-9                              # the target is a source point
+    weight[on_point] = 0
+    weight[on_point, 0] = 1
+
+    order = np.sort(src_x)                                     # which targets lie inside
+    west, width = order[0], order[-1] - order[0]
+    glob = order.size > 1 and width + np.max(np.diff(order)) >= 360 - 1e-6
+    inside_x = np.ones(new_lon.size, bool) if glob else (new_lon - west) % 360 <= width + 1e-9
+    inside_y = (new_lat >= src_y.min() - 1e-9) & (new_lat <= src_y.max() + 1e-9)
+    inside = (inside_y[:, None] & inside_x[None]).ravel()
+
+    fields = set(field_names(data))
+    out = Data(attrs=dict(data.attrs), unlimited=set(data.unlimited))
+    for name, v in data.vars.items():
+        if name in (lon_name, lat_name):
+            attrs = {k: a for k, a in v.attrs.items() if k != "bounds"}
+            out.vars[name] = Var(v.dims, new_lon if name == lon_name else new_lat, attrs)
+        elif ydim not in v.dims and xdim not in v.dims:
+            out.vars[name] = v.copy()
+        elif name in fields and ydim in v.dims and xdim in v.dims:
+            ay, ax = v.dims.index(ydim), v.dims.index(xdim)
+            a = np.moveaxis(v.data.astype("float64"), (ay, ax), (-2, -1))
+            picked = a.reshape(a.shape[:-2] + (-1,))[..., index]
+            valid = np.isfinite(picked)
+            total = (np.where(valid, picked, 0) * weight).sum(-1)
+            norm = (valid * weight).sum(-1)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                res = np.where((norm > 0) & inside, total / norm, np.nan)
+            res = res.reshape(a.shape[:-2] + (new_lat.size, new_lon.size))
+            out.vars[name] = _result(v, np.moveaxis(res, (-2, -1), (ay, ax)), "remap")
+    return out
+
+
 def target_grid(spec: str):
-    """'r360x180' (global regular), 'lon0:lon1:dlon/lat0:lat1:dlat' or one point 'lon=38.5_lat=13.5'."""
+    """'r360x180' (global regular), 'lon0:lon1:dlon/lat0:lat1:dlat', one point
+    'lon=38.5_lat=13.5', a CDO grid description file, or a NetCDF file whose grid is used."""
+    if Path(spec).is_file():
+        return grid_from_file(spec)
     try:
         if spec.startswith("lon="):
             m = re.fullmatch(r"lon=([^_,/]+)_lat=([^_,/]+)", spec)

@@ -368,6 +368,17 @@ Inputs are consecutive monthly values, each file with one variable over time, bo
 and months. Precipitation and PET are mm per month (PET positive). Temperatures are monthly means
 in degrees Celsius, or Kelvin with units `K`. The PET methods need a latitude coordinate.
 
+## Target grids
+
+```bash
+pvcdo griddes chirps.nc > chirps_grid.txt
+pvcdo remapbil,chirps_grid.txt era5.nc era5_on_chirps.nc
+pvcdo remapcon,chirps.nc era5.nc era5_on_chirps.nc     # a data file also works
+```
+
+`remapbil` keeps a value that falls exactly on a source point even if a neighbour is missing; CDO
+reports it missing. Outside the source grid, `remapnn` and `remapdis` give missing where CDO extrapolates.
+
 ## Differences from CDO
 
 Compare with `pytest tests/test_reference.py` (needs CDO and NCO installed).

@@ -167,10 +167,15 @@ other grid types and most parameter combinations were not compared.
 | selindexbox | Matched | `sellonlatidxbox` is accepted as the same operator. |
 | timcor | Matched | With one valid pair CDO gives -1; pvcdo gives missing. |
 | timcovar | Matched | |
+| remapdis | Matched | Inside the source grid. CDO also fills points outside it. |
+| setgrid | Matched | lonlat and gaussian grid descriptions, or a NetCDF file. |
+| griddes | Compared by use | Its output is accepted by CDO as a target grid. |
+| showvar | Alias | Same as showname. |
+| log | Alias | Same as ln. |
 
 `spi` and `trend_mk` are PVCdo operators with no CDO counterpart; see AUDIT_2.0.md.
 
-Requested but not implemented: setgrid, setgridtype, remapdis, genbil, gennn, gengrid, ymonpctl, griddes, selgrid, ninfo, showvar, log. (`ln` covers the natural logarithm.)
+Requested but not implemented: setgridtype, genbil, gennn, gengrid, ymonpctl, selgrid, ninfo.
 
 ## NCO-style tools
 
