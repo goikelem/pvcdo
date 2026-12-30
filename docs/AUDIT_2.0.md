@@ -19,6 +19,7 @@ round. The CLI, I/O, operator, NCO, GeoTIFF, shapefile and viewer code was read 
 | Medium | vertstd, vertvar | A 2-D field passed through unchanged, looking like a spread | 0 (or missing for n-1), as CDO |
 | High | pvcdo_io.encode | A real result equal to the input's missing-value code was read back as missing | A safe fill value is used when they collide |
 | High | pvcdo_ops, pvcdo_io | Arithmetic on large files built full-size copies in memory | Computed and written in slabs |
+| High | pvcdo_ops.binary, map_fields | With a scalar variable such as `crs`, `sub` and similar crashed and `mulc` changed the scalar (present in the uploaded code) | CDO-style operators leave scalars unchanged; NCO tools operate on them, as NCO does |
 | Medium | setctomiss | Tolerance removed values near the constant | Exact comparison |
 | Medium | pvcdo_io time handling | `months since`, `years since`, Julian calendar rejected | Supported |
 | Medium | pvcdo_io.write | NetCDF-3 became NetCDF-4; compression was dropped | Flavour and zlib of the first input kept |
@@ -41,7 +42,10 @@ Missing operators are listed in COMPATIBILITY.md.
 
 ## Test results
 - Uploaded code: 49 passed with netCDF4; 3 failed without it (the SciPy writer).
-- This release: 203 passed (Python 3.12, fresh virtual environment with declared dependencies, Linux).
+- This release: 208 passed (Python 3.12, fresh virtual environment with declared dependencies, Linux).
+- Without netCDF4/h5netcdf: 86 passed; 4 test groups that need netCDF4 are skipped. mergetime, monsum, ncra,
+  mulc, anomaly subtraction and copy on NetCDF-3 files with a scalar matched NumPy.
+- The SPI and trend comparisons need `pip install climate-indices pymannkendall`; otherwise they are skipped.
 - Linux installer: `install.sh --cli-only` installed and ran in an empty HOME.
 - Not run: Windows, Conda, Debian, viewer on a real display, the full installer with the viewer, real datasets.
 

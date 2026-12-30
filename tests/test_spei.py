@@ -2,9 +2,10 @@
 import shutil
 import subprocess
 
-import netCDF4
-import numpy as np
 import pytest
+
+netCDF4 = pytest.importorskip("netCDF4")     # these tests read results with it
+import numpy as np
 
 import pvcdo_cli
 import pvcdo_climate as climate

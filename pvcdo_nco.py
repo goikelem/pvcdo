@@ -303,7 +303,7 @@ def compute(tool, opts, inputs) -> Data:
         op = opts.get("operation", "sbt")
         if op not in names:
             raise ToolError(f"unsupported operation '{op}'")
-        return ops.binary(inputs[0], inputs[1], names[op])
+        return ops.binary(inputs[0], inputs[1], names[op], scalars=True)
     if tool == "ncflint":
         if len(inputs) != 2:
             raise ToolError("ncflint needs two input files")
@@ -312,8 +312,8 @@ def compute(tool, opts, inputs) -> Data:
         except ValueError as exc:
             raise ToolError("ncflint -w needs numbers") from exc
         w1, w2 = weights if len(weights) == 2 else (weights[0], 1 - weights[0])
-        scaled = [ops.map_fields(d, lambda a, w=w: a * w) for d, w in zip(inputs, (w1, w2))]
-        return ops.binary(scaled[0], scaled[1], "add")
+        scaled = [ops.map_fields(d, lambda a, w=w: a * w, scalars=True) for d, w in zip(inputs, (w1, w2))]
+        return ops.binary(scaled[0], scaled[1], "add", scalars=True)
     if tool == "ncwa":
         data = inputs[0]
         dims = _names(opts, "average") or list(data.sizes)

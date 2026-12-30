@@ -1,8 +1,9 @@
 """One test for every bug fixed in the 2.0 audit. Expected values are computed here with
 NumPy, or are the behaviour confirmed against CDO 2.4.0 / NCO 5.2.1."""
-import netCDF4
-import numpy as np
 import pytest
+
+netCDF4 = pytest.importorskip("netCDF4")     # these tests read results with it
+import numpy as np
 
 import pvcdo_cli
 import pvcdo_io as io
@@ -301,3 +302,16 @@ def test_streamed_joining_matches_in_memory(monkeypatch, tmp_path, command, kind
     for name in ("pr", "time"):
         np.testing.assert_allclose(values(tmp_path / "streamed.nc", name), values(tmp_path / "whole.nc", name),
                                    rtol=1e-6, atol=1e-9)
+
+
+@pytest.mark.parametrize("command,crs,pr", [
+    (["sub", "IN", "IN"], 7, 0), (["mulc,2", "IN"], 7, 2), (["add", "IN", "IN"], 7, 2),   # CDO style
+    (["ncdiff", "IN", "IN"], 0, 0), (["ncflint", "-w", "1,1", "IN", "IN"], 14, 2),       # as NCO 5.2.1
+])
+def test_scalar_variables_in_arithmetic(tmp_path, command, crs, pr):
+    data = _data()
+    data.vars["crs"] = io.Var((), np.int32(7))
+    io.write(data, tmp_path / "in.nc")
+    run(*[str(tmp_path / "in.nc") if a == "IN" else a for a in command], tmp_path / "o.nc")
+    assert values(tmp_path / "o.nc", "crs") == crs
+    np.testing.assert_allclose(values(tmp_path / "o.nc"), VALUES * pr, rtol=1e-6)

@@ -1,8 +1,9 @@
 """SPI and trends against independent published implementations (skipped when those are
 not installed: pip install climate-indices pymannkendall) and against SciPy."""
-import netCDF4
-import numpy as np
 import pytest
+
+netCDF4 = pytest.importorskip("netCDF4")     # these tests read results with it
+import numpy as np
 from scipy import stats
 
 import pvcdo_cli

@@ -48,6 +48,13 @@ def field_names(data: Data) -> list:
     return [n for n in data.vars if n not in skip]
 
 
+def gridded_names(data: Data) -> list:
+    """field_names without scalars such as 'crs' (CDO does not calculate with them),
+    unless the data holds nothing but scalars."""
+    names = field_names(data)
+    return [n for n in names if data.vars[n].dims] or names
+
+
 def horizontal_dims(data: Data):
     """(y dimension, x dimension)."""
     lon, lat = lonlat(data)
@@ -570,13 +577,14 @@ def _fieldwise(v: Var, parts, func, stat) -> Var:
     return out
 
 
-def binary(a: Data, b: Data, op: str, by_order=False) -> Data:
+def binary(a: Data, b: Data, op: str, by_order=False, scalars=False) -> Data:
     """a <op> b for fields with matching names. b may have a single time step.
 
     by_order (CDO): if the names differ but both files hold the same number of
     fields, pair them in file order.
     """
-    fa, fb = field_names(a), field_names(b)
+    names = field_names if scalars else gridded_names
+    fa, fb = names(a), names(b)
     pairs = [(n, n) for n in fa if n in fb]
     if not pairs and by_order and len(fa) == len(fb):
         pairs = list(zip(fa, fb))
@@ -598,7 +606,7 @@ def binary(a: Data, b: Data, op: str, by_order=False) -> Data:
         def apply(x, y):
             other = y.data if x.shape == y.shape else _align(y, x)
             with np.errstate(all="ignore"):
-                res = BINARY[op](x.data.astype("float64"), np.asarray(other, dtype="float64"))
+                res = np.array(BINARY[op](x.data.astype("float64"), np.asarray(other, dtype="float64")))
             res[~np.isfinite(res)] = np.nan
             return res
 
@@ -645,9 +653,9 @@ def _like_time(other: Data, ref: Data, cdim: str, tdim: str) -> Data:
     return out
 
 
-def map_fields(data: Data, func) -> Data:
+def map_fields(data: Data, func, scalars=False) -> Data:
     out = data.copy()
-    for name in field_names(data):
+    for name in (field_names if scalars else gridded_names)(data):
         v = data.vars[name]
 
         def apply(x):

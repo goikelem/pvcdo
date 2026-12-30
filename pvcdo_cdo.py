@@ -298,7 +298,7 @@ def _misstoc(d, p):
 def _ctomiss(d, p):
     c = _numbers(p, 1)[0]
     out = d[0].copy()
-    for name in ops.field_names(out):
+    for name in ops.gridded_names(out):
         v = out.vars[name]
         same = v.data == (v.data.dtype.type(c) if v.data.dtype.kind == "f" else c)
         if same.any():
