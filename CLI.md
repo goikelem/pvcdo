@@ -396,3 +396,13 @@ Compare with `pytest tests/test_reference.py` (needs CDO and NCO installed).
 python tools/compare_with_cdo.py your_file.nc
 python tools/compare_with_cdo.py global_file.nc --box 33,48,3,15
 ```
+
+## Extract by mask
+
+```bash
+pvcdo extractbymask,region.shp input.tif output.tif    # crop to the polygons and mask outside
+pvcdo maskregion,region.shp input.tif output.tif       # mask only, full grid kept (as CDO)
+```
+
+A cell is inside when its centre is inside a polygon. Use longitude/latitude shapefiles with
+longitude/latitude grids.

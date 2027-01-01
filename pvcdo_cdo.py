@@ -290,6 +290,13 @@ def _maskregion(d, p):
     return ops.mask_region(d[0], p[0])
 
 
+@operator("extractbymask", help="extractbymask,SHAPEFILE: maskregion, then crop to the polygons")
+def _extractbymask(d, p):
+    if len(p) != 1 or not p[0]:
+        raise ToolError("extractbymask needs one file: extractbymask,region.shp")
+    return ops.extract_by_mask(d[0], p[0])
+
+
 # -- arithmetic ----------------------------------------------------------------
 for _name in ops.BINARY:
     operator(_name, 2, help=f"{_name} two files")(

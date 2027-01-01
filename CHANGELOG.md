@@ -2,6 +2,7 @@
 
 ## 2.0.0.dev1
 ### Added
+- `extractbymask`: mask by shapefile and crop to its extent.
 - `remapdis`, `setgrid`, `griddes`, `showvar`, `log`; remap targets may be CDO grid files or NetCDF files.
 - `timcor`, `timcovar`, `selindexbox` / `sellonlatidxbox`.
 - `spei,SCALE[,FIRST,LAST]`, `pet_thornthwaite`, `pet_hargreaves`.

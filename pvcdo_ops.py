@@ -726,9 +726,8 @@ def map_fields(data: Data, func, scalars=False) -> Data:
     return out
 
 
-def mask_region(data: Data, shapefile) -> Data:
-    """Set every cell outside the polygons of a shapefile to missing (CDO maskregion)."""
-    import sys
+def _inside_polygons(data: Data, shapefile):
+    """(horizontal dimensions, boolean array): which cell centres the polygons contain."""
     import pvcdo_shape as shape
 
     lon_name, lat_name = lonlat(data)
@@ -751,7 +750,39 @@ def mask_region(data: Data, shapefile) -> Data:
     if not inside.any():
         raise ToolError("no grid points inside the polygons (do the shapefile and the data "
                         "use the same longitude/latitude coordinates?)")
+    return dims, inside
 
+
+def extract_by_mask(data: Data, shapefile) -> Data:
+    """maskregion, then cut the grid down to the rows and columns that hold cells inside."""
+    dims, inside = _inside_polygons(data, shapefile)
+    out = mask_region(data, shapefile)
+    for axis, dim in enumerate(dims):
+        used = np.flatnonzero(inside.any(axis=tuple(a for a in range(inside.ndim) if a != axis)))
+        index = np.arange(used[0], used[-1] + 1)
+        lon_name = lonlat(out)[0]
+        lon = out.vars[lon_name]
+        # a region across the 0 meridian of a global 0..360 grid: take it as one piece
+        if lon.dims == (dim,) and used.size < index.size:
+            x = lon.data.astype(float)
+            gap = int(np.argmax(np.diff(used))) if used.size > 1 else 0
+            step = abs(x[1] - x[0])
+            if x.size * step >= 360 - 1e-6 and used.size > 1 and used[0] == 0 and used[-1] == x.size - 1:
+                east = np.arange(used[gap + 1], x.size)
+                index = np.r_[east, np.arange(0, used[gap] + 1)]
+                shifted = x.copy()
+                shifted[east] -= 360
+                out.vars[lon_name] = Var(lon.dims, shifted, {k: a for k, a in lon.attrs.items() if k != "bounds"})
+                out.vars.pop(str(lon.attrs.get("bounds", "")), None)
+        out = isel(out, dim, index)
+    return out
+
+
+def mask_region(data: Data, shapefile) -> Data:
+    """Set every cell outside the polygons of a shapefile to missing (CDO maskregion)."""
+    import sys
+
+    dims, inside = _inside_polygons(data, shapefile)
     out, partial = data.copy(), []
     for name in field_names(data):
         v = data.vars[name]

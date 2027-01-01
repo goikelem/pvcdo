@@ -394,3 +394,39 @@ def test_setgrid(tmp_path, source):
     np.testing.assert_array_equal(values(tmp_path / "o.nc", "lon"), [100, 101, 102, 103])
     np.testing.assert_array_equal(values(tmp_path / "o.nc", "lat"), [50, 52, 54])
     np.testing.assert_allclose(values(tmp_path / "o.nc"), VALUES)
+
+
+def _square(tmp_path, west, east, south, north):
+    shapefile = pytest.importorskip("shapefile")
+    w = shapefile.Writer(str(tmp_path / "reg"), shapeType=5)
+    w.field("n", "C")
+    w.poly([[[west, south], [west, north], [east, north], [east, south], [west, south]]])
+    w.record("a")
+    w.close()
+    return tmp_path / "reg.shp"
+
+
+@pytest.mark.parametrize("suffix", [".nc", ".tif"])
+def test_extract_by_mask_crops(tmp_path, source, suffix):
+    region = _square(tmp_path, 30.5, 32.5, 5, 25)                 # columns 31, 32; rows 10, 20
+    if suffix == ".tif":
+        pytest.importorskip("rasterio")
+    run(f"extractbymask,{region}", source, tmp_path / ("o" + suffix))
+    out = io.read(tmp_path / ("o" + suffix))
+    name = next(n for n, v in out.vars.items() if v.data.ndim == 3)
+    lat = out.vars["lat"].data
+    data = out.vars[name].data[:, np.argsort(lat)]
+    np.testing.assert_allclose(out.vars["lon"].data, [31, 32])
+    np.testing.assert_allclose(np.sort(lat), [10, 20])
+    np.testing.assert_allclose(data, VALUES[:, 1:3, 1:3])
+    io.close_all()
+
+
+def test_extract_by_mask_across_the_meridian(tmp_path):
+    data = _data()
+    data.vars["lon"] = io.Var(("lon",), np.array([0.0, 90, 180, 270]), {"units": "degrees_east"})
+    io.write(data, tmp_path / "g.nc")
+    region = _square(tmp_path, -95, 5, -5, 25)                    # 270 and 0
+    run(f"extractbymask,{region}", tmp_path / "g.nc", tmp_path / "o.nc")
+    np.testing.assert_allclose(values(tmp_path / "o.nc", "lon"), [-90, 0])
+    np.testing.assert_allclose(values(tmp_path / "o.nc"), VALUES[:, :, [3, 0]])
